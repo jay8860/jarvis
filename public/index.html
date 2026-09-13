@@ -295,24 +295,27 @@ let calCache    = [];
 let dashCache   = null;
 let pendingReply= null;
 
-// ─── MEMORY ───────────────────────────────────────
-const MEM_KEY = 'jarvis_memory_v3';
-function loadMemory() {
-  try { return JSON.parse(localStorage.getItem(MEM_KEY)) || {facts:[],lastSeen:null}; }
-  catch { return {facts:[],lastSeen:null}; }
+// ─── MEMORY (server-backed — persists across devices/browsers) ───
+let memoryState = { facts: [], lastSeen: null };
+async function initMemory() {
+  try {
+    const r = await fetch('/api/memory');
+    if (r.ok) memoryState = await r.json();
+  } catch {}
+  updateMemDisplay();
 }
-function saveMemory(m) { try{localStorage.setItem(MEM_KEY,JSON.stringify(m));}catch{} }
 function addMemoryFact(fact) {
-  const m = loadMemory();
-  if(!m.facts.includes(fact)) { m.facts=[...m.facts,fact].slice(-80); m.lastSeen=new Date().toISOString(); saveMemory(m); }
+  if (!memoryState.facts.includes(fact)) {
+    memoryState.facts = [...memoryState.facts, fact].slice(-80);
+    memoryState.lastSeen = new Date().toISOString();
+    fetch('/api/memory', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({facts:[fact]})}).catch(()=>{});
+  }
   updateMemDisplay();
 }
 function updateMemDisplay() {
-  const m = loadMemory();
-  document.getElementById('memCount').textContent='MEM:'+m.facts.length;
-  document.getElementById('dMem').style.width=Math.min(100,m.facts.length*1.25)+'%';
+  document.getElementById('memCount').textContent='MEM:'+memoryState.facts.length;
+  document.getElementById('dMem').style.width=Math.min(100,memoryState.facts.length*1.25)+'%';
 }
-updateMemDisplay();
 
 // ─── HEX BG ───────────────────────────────────────
 (function(){
@@ -672,7 +675,6 @@ async function handleQuery(q){
     draftReply(email.id,email.subject,email.from,email.snippet,q);return;
   }
 
-  const mem=loadMemory();
   const wCtx=weatherCache?weatherCache.temp+'°C, '+weatherCache.condition+', humidity '+weatherCache.humidity+'%':'';
   const eCtx=emailCache.length?emailCache.length+' unread — latest: "'+emailCache[0]?.subject+'" from '+extractName(emailCache[0]?.from):'';
   const calCtx=calCache.length?calCache.map(e=>e.start+' '+e.title).join(', '):'';
@@ -680,7 +682,7 @@ async function handleQuery(q){
 
   try{
     const r=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({query:q,history:convHistory.slice(-6),memory:mem.facts.slice(-20),
+      body:JSON.stringify({query:q,history:convHistory.slice(-6),memory:memoryState.facts.slice(-20),
         weatherCtx:wCtx,emailCtx:eCtx,calendarCtx:calCtx,dashCtx:dashCtx})});
     const data=await r.json();
     const resp=data.response||"I lost my train of thought, Sir.";
@@ -873,9 +875,8 @@ async function loadDashboard(){
 async function init(){
   await loadStatus();
   // Fire all loaders in parallel, wait 3.5s so data arrives before briefing
-  await Promise.all([loadWeather(),loadEmails(),loadCalendar(),loadNews(),loadDashboard()]);
-  const mem=loadMemory();
-  mem.lastSeen=new Date().toISOString();saveMemory(mem);
+  await Promise.all([loadWeather(),loadEmails(),loadCalendar(),loadNews(),loadDashboard(),initMemory()]);
+  fetch('/api/memory',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({facts:[]})}).catch(()=>{});
   // Generate a real morning briefing from live data
   setTimeout(async()=>{
     try{

@@ -1,13 +1,15 @@
 require('dotenv').config();
-const express  = require('express');
+const express    = require('express');
+const rateLimit  = require('express-rate-limit');
 const { google } = require('googleapis');
-const axios    = require('axios');
-const path     = require('path');
-const fs       = require('fs');
-const crypto   = require('crypto');
+const axios      = require('axios');
+const path       = require('path');
+const fs         = require('fs');
+const crypto     = require('crypto');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
+app.set('trust proxy', 1); // Railway sits behind a proxy — needed for correct client IPs (rate limiting, logs)
 
 // ─── ACCESS CONTROL ───────────────────────────────────────────────────────────
 // JARVIS reads/sends real Gmail, so the whole app must not sit open on the
@@ -41,8 +43,33 @@ if (AUTH_USER && AUTH_PASS) {
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json({ limit: '4mb' }));
 
-// ─── MEMORY FILE ─────────────────────────────────────────────────────────────
-const MEMORY_FILE = path.join('/tmp', 'jarvis_memory.json');
+// ─── RATE LIMITING ────────────────────────────────────────────────────────────
+// General ceiling on all API traffic, plus a tighter one on the Gemini-backed
+// endpoints since those cost money per call.
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.API_RATE_LIMIT_MAX || '300', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const aiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: parseInt(process.env.AI_RATE_LIMIT_MAX || '40', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { response: 'Too many requests in a short time, Sir. Please wait a few minutes.', error: 'rate_limited' },
+});
+app.use('/api/', apiLimiter);
+
+// ─── PERSISTENT DATA (memory + reminders) ────────────────────────────────────
+// DATA_DIR must point at a mounted volume in production (e.g. a Railway Volume)
+// or this data is wiped on every redeploy/restart just like the old /tmp file.
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+
+const MEMORY_FILE    = path.join(DATA_DIR, 'jarvis_memory.json');
+const REMINDERS_FILE = path.join(DATA_DIR, 'jarvis_reminders.json');
+
 function loadMemory() {
   try { return JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8')); }
   catch { return { facts: [], lastSeen: null }; }
@@ -53,13 +80,37 @@ function saveMemory(data) {
 
 // ─── SSE CLIENTS (for reminders push) ────────────────────────────────────────
 const sseClients = new Map();
-let reminders    = [];
+let reminders    = []; // in-memory: [{ id, message, fireAt, timeout }]
 
 function pushEvent(data) {
   sseClients.forEach(res => {
     try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch {}
   });
 }
+
+function persistReminders() {
+  const serializable = reminders.map(({ id, message, fireAt }) => ({ id, message, fireAt }));
+  try { fs.writeFileSync(REMINDERS_FILE, JSON.stringify(serializable, null, 2)); } catch {}
+}
+
+function scheduleReminder(id, message, fireAt) {
+  const delayMs = new Date(fireAt).getTime() - Date.now();
+  const timeout = setTimeout(() => {
+    pushEvent({ type: 'reminder', id, message });
+    reminders = reminders.filter(r => r.id !== id);
+    persistReminders();
+  }, Math.max(0, delayMs));
+  reminders.push({ id, message, fireAt, timeout });
+}
+
+// Restore reminders that survived a restart. One overdue while the server was
+// down still fires immediately — late is better than silently dropped.
+(function restoreReminders() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(REMINDERS_FILE, 'utf8'));
+    for (const r of saved) scheduleReminder(r.id, r.message, r.fireAt);
+  } catch {}
+})();
 
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -197,7 +248,7 @@ app.get('/api/emails/:id/body', async (req, res) => {
 });
 
 // ─── EMAIL DRAFT REPLY ────────────────────────────────────────────────────────
-app.post('/api/emails/draft-reply', async (req, res) => {
+app.post('/api/emails/draft-reply', aiLimiter, async (req, res) => {
   const { emailSubject, emailFrom, emailBody, emailSnippet, intent } = req.body;
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return res.status(503).json({ error: 'Gemini not configured' });
@@ -324,17 +375,14 @@ app.post('/api/reminders', (req, res) => {
     return res.status(400).json({ error:'Provide message and delayMs' });
   const id = Date.now().toString();
   const fireAt = new Date(Date.now() + delayMs).toISOString();
-  const timeout = setTimeout(() => {
-    pushEvent({ type:'reminder', id, message });
-    reminders = reminders.filter(r => r.id !== id);
-  }, delayMs);
-  reminders.push({ id, message, fireAt, timeout });
+  scheduleReminder(id, message, fireAt);
+  persistReminders();
   res.json({ id, message, fireAt });
 });
 
 app.delete('/api/reminders/:id', (req, res) => {
   const r = reminders.find(r => r.id===req.params.id);
-  if (r) { clearTimeout(r.timeout); reminders = reminders.filter(x => x.id!==req.params.id); }
+  if (r) { clearTimeout(r.timeout); reminders = reminders.filter(x => x.id!==req.params.id); persistReminders(); }
   res.json({ success:true });
 });
 
@@ -440,7 +488,7 @@ app.post('/api/memory', (req, res) => {
 });
 
 // ─── ASK GEMINI (REST, no SDK) ───────────────────────────────────────────────
-app.post('/api/ask', async (req, res) => {
+app.post('/api/ask', aiLimiter, async (req, res) => {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return res.status(503).json({
     response:"The Gemini AI module is offline, Sir. Please set your GEMINI_API_KEY in Railway's environment variables."
