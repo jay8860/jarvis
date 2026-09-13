@@ -4,9 +4,39 @@ const { google } = require('googleapis');
 const axios    = require('axios');
 const path     = require('path');
 const fs       = require('fs');
+const crypto   = require('crypto');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
+
+// ─── ACCESS CONTROL ───────────────────────────────────────────────────────────
+// JARVIS reads/sends real Gmail, so the whole app must not sit open on the
+// public Railway URL. Set JARVIS_AUTH_USER + JARVIS_AUTH_PASS to require
+// HTTP Basic Auth on every request; without them the server runs open (dev only).
+const AUTH_USER = process.env.JARVIS_AUTH_USER;
+const AUTH_PASS = process.env.JARVIS_AUTH_PASS;
+function timingSafeEqual(a, b) {
+  const bufA = Buffer.from(a), bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+if (AUTH_USER && AUTH_PASS) {
+  app.use((req, res, next) => {
+    const hdr = req.headers.authorization || '';
+    if (hdr.startsWith('Basic ')) {
+      const decoded = Buffer.from(hdr.slice(6), 'base64').toString('utf8');
+      const sep = decoded.indexOf(':');
+      const user = sep === -1 ? decoded : decoded.slice(0, sep);
+      const pass = sep === -1 ? ''      : decoded.slice(sep + 1);
+      if (timingSafeEqual(user, AUTH_USER) && timingSafeEqual(pass, AUTH_PASS)) return next();
+    }
+    res.set('WWW-Authenticate', 'Basic realm="JARVIS"');
+    res.status(401).send('Authentication required.');
+  });
+} else {
+  console.warn('⚠️  JARVIS_AUTH_USER/JARVIS_AUTH_PASS not set — JARVIS is running WITHOUT authentication.');
+  console.warn('   Anyone with the URL can read/send your Gmail and use every feature. Set both env vars to lock it down.');
+}
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json({ limit: '4mb' }));
