@@ -2,10 +2,21 @@ require('dotenv').config();
 const express    = require('express');
 const rateLimit  = require('express-rate-limit');
 const { google } = require('googleapis');
-const axios      = require('axios');
 const path       = require('path');
 const fs         = require('fs');
 const crypto     = require('crypto');
+
+const cache = require('./lib/cache');
+const { generate } = require('./lib/gemini');
+const { buildDigest, plainBrief } = require('./lib/digest');
+const { istDate, safeHttpUrl, clip, parseTimeMinutes, formatMinutes } = require('./lib/util');
+const { createReviewDashboard } = require('./lib/integrations/reviewDashboard');
+const { createPrayas }          = require('./lib/integrations/prayas');
+const { createGrievances }      = require('./lib/integrations/grievances');
+const { createWeather }         = require('./lib/integrations/weather');
+const { createCalendar }        = require('./lib/integrations/calendar');
+const { createGmail }           = require('./lib/integrations/gmail');
+const news = require('./lib/integrations/news');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -17,12 +28,13 @@ app.set('trust proxy', 1); // Railway sits behind a proxy — needed for correct
 // HTTP Basic Auth on every request; without them the server runs open (dev only).
 const AUTH_USER = process.env.JARVIS_AUTH_USER;
 const AUTH_PASS = process.env.JARVIS_AUTH_PASS;
+const AUTH_ON   = Boolean(AUTH_USER && AUTH_PASS);
 function timingSafeEqual(a, b) {
   const bufA = Buffer.from(a), bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
-if (AUTH_USER && AUTH_PASS) {
+if (AUTH_ON) {
   app.use((req, res, next) => {
     const hdr = req.headers.authorization || '';
     if (hdr.startsWith('Basic ')) {
@@ -41,14 +53,14 @@ if (AUTH_USER && AUTH_PASS) {
 }
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '1mb' }));
 
 // ─── RATE LIMITING ────────────────────────────────────────────────────────────
 // General ceiling on all API traffic, plus a tighter one on the Gemini-backed
 // endpoints since those cost money per call.
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: parseInt(process.env.API_RATE_LIMIT_MAX || '300', 10),
+  max: parseInt(process.env.API_RATE_LIMIT_MAX || '600', 10),
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -63,7 +75,7 @@ app.use('/api/', apiLimiter);
 
 // ─── PERSISTENT DATA (memory + reminders) ────────────────────────────────────
 // DATA_DIR must point at a mounted volume in production (e.g. a Railway Volume)
-// or this data is wiped on every redeploy/restart just like the old /tmp file.
+// or this data is wiped on every redeploy/restart.
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 
@@ -78,9 +90,10 @@ function saveMemory(data) {
   try { fs.writeFileSync(MEMORY_FILE, JSON.stringify(data, null, 2)); } catch {}
 }
 
-// ─── SSE CLIENTS (for reminders push) ────────────────────────────────────────
+// ─── SSE CLIENTS (reminder push) ─────────────────────────────────────────────
 const sseClients = new Map();
 let reminders    = []; // in-memory: [{ id, message, fireAt, timeout }]
+const MAX_TIMEOUT_MS = 2 ** 31 - 1; // setTimeout fires immediately past this, so reminders are capped below it
 
 function pushEvent(data) {
   sseClients.forEach(res => {
@@ -94,12 +107,12 @@ function persistReminders() {
 }
 
 function scheduleReminder(id, message, fireAt) {
-  const delayMs = new Date(fireAt).getTime() - Date.now();
+  const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(0, new Date(fireAt).getTime() - Date.now()));
   const timeout = setTimeout(() => {
     pushEvent({ type: 'reminder', id, message });
     reminders = reminders.filter(r => r.id !== id);
     persistReminders();
-  }, Math.max(0, delayMs));
+  }, delayMs);
   reminders.push({ id, message, fireAt, timeout });
 }
 
@@ -118,9 +131,11 @@ app.get('/api/events', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
   res.write('data: {"type":"connected"}\n\n');
-  const id = Date.now();
+  const id = crypto.randomUUID();
   sseClients.set(id, res);
-  req.on('close', () => sseClients.delete(id));
+  // Comment frames keep idle proxies (Railway) from silently dropping the stream.
+  const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 25000);
+  req.on('close', () => { clearInterval(ping); sseClients.delete(id); });
 });
 
 // ─── GOOGLE OAUTH2 ────────────────────────────────────────────────────────────
@@ -147,424 +162,329 @@ app.get('/auth/google', (_req, res) => {
 
 app.get('/auth/callback', async (req, res) => {
   try {
-    const { tokens } = await oauth2Client.getToken(req.query.code);
+    const { tokens } = await oauth2Client.getToken(String(req.query.code || ''));
     oauth2Client.setCredentials(tokens);
+    const shown = String(tokens.refresh_token || '(use existing)').replace(/[^\w\-./~+=]/g, '');
     res.send(`<!DOCTYPE html><html><head><title>JARVIS Auth</title>
-      <style>body{background:#000d1a;color:#00d4ff;font-family:monospace;display:flex;
-        align-items:center;justify-content:center;height:100vh;flex-direction:column}
-        pre{background:#001a33;padding:20px;border:1px solid #00d4ff;border-radius:8px;
-        margin-top:20px;color:#00ff88;white-space:pre-wrap;word-break:break-all}</style>
+      <style>body{background:#0b1220;color:#7dd3fc;font-family:monospace;display:flex;
+        align-items:center;justify-content:center;height:100vh;flex-direction:column;padding:16px}
+        pre{background:#111c33;padding:20px;border:1px solid #1e3a5f;border-radius:8px;
+        margin-top:20px;color:#86efac;white-space:pre-wrap;word-break:break-all}</style>
       </head><body>
-      <h1>⚡ JARVIS — Gmail Connected</h1>
-      <pre>GOOGLE_REFRESH_TOKEN=${tokens.refresh_token || '(use existing)'}</pre>
-      <p style="color:#ff6600;margin-top:20px">Add this to Railway Variables, then redeploy.</p>
+      <h1>JARVIS — Gmail connected</h1>
+      <pre>GOOGLE_REFRESH_TOKEN=${shown}</pre>
+      <p style="color:#fdba74;margin-top:20px">Add this to Railway Variables, then redeploy.</p>
     </body></html>`);
-  } catch (err) { res.status(500).send(`Auth error: ${err.message}`); }
+  } catch (err) { res.status(500).send('Auth error: could not exchange the authorisation code.'); }
+});
+
+// ─── INTEGRATIONS ─────────────────────────────────────────────────────────────
+const review     = createReviewDashboard();
+const prayas     = createPrayas();
+const grievances = createGrievances();
+const weather    = createWeather();
+const calendar   = createCalendar();
+const gmail      = createGmail(oauth2Client);
+
+const TTL = { weather: 10 * 60e3, news: 15 * 60e3, agenda: 5 * 60e3, review: 5 * 60e3, prayas: 5 * 60e3,
+  grievances: 5 * 60e3, inbox: 2 * 60e3, briefing: 30 * 60e3, digest: 2 * 60e3 };
+
+const sources = {
+  weather:    () => cache.remember('weather',    TTL.weather,    () => weather.fetchWeather()).then(r => r.value),
+  review:     () => cache.remember('review',     TTL.review,     () => review.fetchOverview()).then(r => r.value),
+  prayas:     () => cache.remember('prayas',     TTL.prayas,     () => prayas.fetchOverview()).then(r => r.value),
+  grievances: () => cache.remember('grievances', TTL.grievances, () => grievances.fetchOverview()).then(r => r.value),
+  inbox:      () => cache.remember('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)).then(r => r.value),
+  calendar:   () => cache.remember('calendar',   TTL.agenda,     () => calendar.fetchAgenda(7)).then(r => r.value),
+};
+
+// Calendar feed + Review Dashboard planner, merged. The planner can itself sync from the
+// same Apple calendar, so duplicates (same day + same title) collapse into one entry.
+async function loadAgenda() {
+  const [cal, rev] = await Promise.allSettled([sources.calendar(), sources.review()]);
+  const state = r => (r.status === 'fulfilled' ? 'ok' : r.reason?.code === 'NOT_CONFIGURED' ? 'off' : 'error');
+  const status = { calendar: state(cal), review: state(rev) };
+  if (status.calendar !== 'ok' && status.review !== 'ok') {
+    throw (cal.reason?.code === 'NOT_CONFIGURED' && rev.status === 'rejected' ? rev.reason : cal.reason || rev.reason);
+  }
+
+  const items = new Map();
+  const norm = t => String(t).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  for (const e of cal.status === 'fulfilled' ? cal.value : []) items.set(`${e.date}|${norm(e.title)}`, { ...e, minutes: parseTimeMinutes(e.time) });
+  if (rev.status === 'fulfilled') {
+    for (const e of [...rev.value.events.today, ...rev.value.events.upcoming]) {
+      const key = `${e.date}|${norm(e.title)}`;
+      const mins = parseTimeMinutes(e.time);
+      const extra = { department: e.department, type: e.type, venue: e.venue };
+      if (items.has(key)) { Object.assign(items.get(key), extra, { alsoInPlanner: true }); continue; }
+      items.set(key, {
+        id: `rd-${e.id}`, title: e.title, date: e.date, time: mins === null ? '' : formatMinutes(mins), endTime: '',
+        allDay: mins === null, location: e.venue, source: 'review', minutes: mins, ...extra,
+      });
+    }
+  }
+  const list = [...items.values()]
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.minutes ?? -1) - (b.minutes ?? -1))
+    .map(({ minutes, ...rest }) => rest);
+  return { items: list, status };
+}
+
+function panel(keyFn, ttlMs, loader) {
+  return async (req, res) => {
+    try {
+      const key = typeof keyFn === 'function' ? keyFn(req) : keyFn;
+      const r = await cache.remember(key, ttlMs, () => loader(req));
+      res.json({ ok: true, data: r.value, fetchedAt: r.fetchedAt, stale: r.stale, ...(r.stale ? { warning: r.error } : {}) });
+    } catch (err) {
+      res.status(err.code === 'BAD_CATEGORY' ? 400 : 200).json({
+        ok: false, configured: err.code !== 'NOT_CONFIGURED', error: clip(err.message, 200),
+      });
+    }
+  };
+}
+
+app.get('/api/panels/weather',    panel('weather',    TTL.weather,    () => weather.fetchWeather()));
+app.get('/api/panels/review',     panel('review',     TTL.review,     () => review.fetchOverview()));
+app.get('/api/panels/prayas',     panel('prayas',     TTL.prayas,     () => prayas.fetchOverview()));
+app.get('/api/panels/grievances', panel('grievances', TTL.grievances, () => grievances.fetchOverview()));
+app.get('/api/panels/inbox',      panel('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)));
+app.get('/api/panels/agenda',     panel('agenda',     TTL.agenda,     loadAgenda));
+app.get('/api/panels/news', panel(
+  req => `news:${req.query.cat || 'india'}`, TTL.news, req => news.fetchCategory(String(req.query.cat || 'india')),
+));
+app.get('/api/news/categories', (_req, res) =>
+  res.json(Object.entries(news.CATEGORIES).map(([id, c]) => ({ id, label: c.label }))));
+
+// Manual "refresh everything" — drops the server-side cache so the next panel fetch is live.
+app.post('/api/panels/refresh', (_req, res) => { cache.clear(); res.json({ ok: true }); });
+
+app.get('/api/panels/links', (_req, res) => {
+  const links = [];
+  const add = (label, url, group, note = '') => { const u = safeHttpUrl(url); if (u) links.push({ label, url: u, group, note }); };
+  add('Review Dashboard', review.base, 'Governance', 'Tasks, reviews, planner');
+  if (prayas.configured) add('JanPrayas', prayas.base, 'Citizen', 'Missions & volunteers');
+  if (grievances.configured) add('Grievance Dashboard', grievances.base, 'Citizen', 'Public complaints');
+  try {
+    for (const l of JSON.parse(process.env.QUICK_LINKS || '[]')) if (l && l.label) add(clip(l.label, 40), l.url, clip(l.group || 'More', 24), clip(l.note || '', 60));
+  } catch { /* malformed QUICK_LINKS is ignored; /api/status reports it */ }
+  res.json(links);
 });
 
 // ─── STATUS ───────────────────────────────────────────────────────────────────
 app.get('/api/status', (_req, res) => {
+  let linksValid = true;
+  try { JSON.parse(process.env.QUICK_LINKS || '[]'); } catch { linksValid = false; }
   res.json({
     status: 'online',
-    gmail:   !!process.env.GOOGLE_REFRESH_TOKEN,
-    weather: !!process.env.OPENWEATHER_API_KEY,
-    gemini:  !!process.env.GEMINI_API_KEY,
-    calendar:!!process.env.APPLE_CALENDAR_URL,
-    dashboard:!!process.env.REVIEW_DASHBOARD_API,
+    protected: AUTH_ON,
+    integrations: {
+      gemini:     Boolean(process.env.GEMINI_API_KEY),
+      gmail:      gmail.connected(),
+      weather:    Boolean(process.env.OPENWEATHER_API_KEY),
+      calendar:   Boolean(process.env.APPLE_CALENDAR_URL),
+      review:     true,
+      prayas:     prayas.configured,
+      grievances: grievances.configured,
+    },
+    quickLinksValid: linksValid,
     timestamp: new Date().toISOString(),
   });
 });
 
-// ─── WEATHER ─────────────────────────────────────────────────────────────────
-app.get('/api/weather', async (req, res) => {
-  const apiKey = process.env.OPENWEATHER_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'OPENWEATHER_API_KEY not set' });
-  try {
-    const lat = process.env.WEATHER_LAT || '18.8990';
-    const lon = process.env.WEATHER_LON || '81.3478';
-    const { data } = await axios.get(
-      `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${apiKey}&units=metric`
-    );
-    res.json({
-      city: data.name || 'Dantewada',
-      temp: Math.round(data.main.temp),
-      feels_like: Math.round(data.main.feels_like),
-      temp_min: Math.round(data.main.temp_min),
-      temp_max: Math.round(data.main.temp_max),
-      condition: data.weather[0].main,
-      description: data.weather[0].description,
-      humidity: data.main.humidity,
-      wind_speed: Math.round(data.wind.speed * 3.6),
-      visibility: Math.round((data.visibility || 10000) / 1000),
-    });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+// ─── EMAIL ACTIONS ────────────────────────────────────────────────────────────
+function emailError(res, err) {
+  console.error('[Gmail]', err.message);
+  res.status(err.code === 'NOT_CONFIGURED' ? 503 : 500).json({ error: clip(err.message, 160) });
+}
 
-// ─── EMAILS LIST ──────────────────────────────────────────────────────────────
-app.get('/api/emails', async (req, res) => {
-  if (!process.env.GOOGLE_REFRESH_TOKEN)
-    return res.status(503).json({ error: 'Gmail not connected. Visit /auth/google', emails: [], count: 0 });
-  try {
-    const gmail   = google.gmail({ version: 'v1', auth: oauth2Client });
-    const listRes = await gmail.users.messages.list({ userId: 'me', q: 'is:unread', maxResults: 15 });
-    const messages = listRes.data.messages || [];
-    const emails   = await Promise.all(
-      messages.slice(0, 8).map(async msg => {
-        const d = await gmail.users.messages.get({ userId:'me', id:msg.id, format:'metadata',
-          metadataHeaders:['Subject','From','Date'] });
-        const h = d.data.payload.headers;
-        const g = n => h.find(x => x.name===n)?.value || '';
-        return { id:msg.id, subject:g('Subject')||'(no subject)', from:g('From'), date:g('Date'),
-          snippet:d.data.snippet||'', threadId:d.data.threadId };
-      })
-    );
-    res.json({ count: listRes.data.resultSizeEstimate || messages.length, emails });
-  } catch (err) { res.status(500).json({ error:err.message, emails:[], count:0 }); }
-});
-
-// ─── EMAIL FULL BODY ──────────────────────────────────────────────────────────
 app.get('/api/emails/:id/body', async (req, res) => {
-  try {
-    const gmail  = google.gmail({ version:'v1', auth:oauth2Client });
-    const detail = await gmail.users.messages.get({ userId:'me', id:req.params.id, format:'full' });
-    let body = '';
-    const payload = detail.data.payload;
-    const extractText = parts => {
-      for (const p of (parts || [])) {
-        if (p.mimeType === 'text/plain' && p.body?.data)
-          return Buffer.from(p.body.data, 'base64').toString('utf-8');
-        if (p.parts) { const r = extractText(p.parts); if (r) return r; }
-      }
-      return '';
-    };
-    if (payload.body?.data) body = Buffer.from(payload.body.data, 'base64').toString('utf-8');
-    else body = extractText(payload.parts);
-    const h = payload.headers;
-    const g = n => h.find(x => x.name===n)?.value || '';
-    res.json({ id:req.params.id, subject:g('Subject'), from:g('From'), date:g('Date'),
-      body: body.replace(/\r\n/g,'\n').trim().slice(0,3000),
-      snippet: detail.data.snippet, threadId: detail.data.threadId });
-  } catch (err) { res.status(500).json({ error:err.message }); }
+  try { res.json(await gmail.getBody(req.params.id)); } catch (err) { emailError(res, err); }
 });
 
-// ─── EMAIL DRAFT REPLY ────────────────────────────────────────────────────────
 app.post('/api/emails/draft-reply', aiLimiter, async (req, res) => {
-  const { emailSubject, emailFrom, emailBody, emailSnippet, intent } = req.body;
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'Gemini not configured' });
-
+  const { emailSubject, emailFrom, emailBody, emailSnippet, intent } = req.body || {};
   const prompt = `Draft a professional email reply on behalf of Jayant Nahata, IAS Officer, District Collector, Dantewada, Chhattisgarh.
 
 ORIGINAL EMAIL:
-From: ${emailFrom}
-Subject: ${emailSubject}
-Content: ${emailBody || emailSnippet}
+From: ${clip(emailFrom, 200)}
+Subject: ${clip(emailSubject, 200)}
+Content: ${String(emailBody || emailSnippet || '').slice(0, 3000)}
 
-INTENT FROM JAYANT: ${intent || 'Write an appropriate, professional reply based on the email content'}
+INTENT FROM JAYANT: ${clip(intent || 'Write an appropriate, professional reply based on the email content', 400)}
 
 Rules:
 - Write ONLY the email body, no subject line
 - Professional, concise, in English
 - Sign off: "Jayant Nahata\\nDistrict Collector, Dantewada"
 - No hollow phrases, be direct and substantive`;
-
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-    const { data } = await axios.post(url, {
-      contents: [{ role:'user', parts:[{ text:prompt }] }],
-      generationConfig: { temperature:0.7, maxOutputTokens:512 }
-    }, { timeout:15000 });
-    const draft = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-    res.json({ draft, subject:`Re: ${emailSubject}`, to:emailFrom });
-  } catch (err) { res.status(500).json({ error:err.message }); }
-});
-
-// ─── EMAIL SEND REPLY ─────────────────────────────────────────────────────────
-app.post('/api/emails/send-reply', async (req, res) => {
-  const { emailId, to, subject, body, threadId } = req.body;
-  if (!process.env.GOOGLE_REFRESH_TOKEN)
-    return res.status(503).json({ error:'Gmail not connected' });
-  try {
-    const gmail = google.gmail({ version:'v1', auth:oauth2Client });
-    const orig  = await gmail.users.messages.get({ userId:'me', id:emailId, format:'metadata',
-      metadataHeaders:['Message-ID','References','In-Reply-To'] });
-    const h    = orig.data.payload.headers;
-    const msgId = h.find(x => x.name==='Message-ID')?.value || '';
-    const refs  = h.find(x => x.name==='References')?.value || '';
-
-    const raw = [
-      `To: ${to}`, `Subject: ${subject}`,
-      `In-Reply-To: ${msgId}`,
-      `References: ${refs ? refs+' '+msgId : msgId}`,
-      `Content-Type: text/plain; charset=utf-8`, `MIME-Version: 1.0`, ``,
-      body
-    ].join('\r\n');
-
-    await gmail.users.messages.send({
-      userId: 'me',
-      requestBody: { raw: Buffer.from(raw).toString('base64url'), threadId: threadId||orig.data.threadId }
-    });
-    res.json({ success:true });
-  } catch (err) { res.status(500).json({ error:err.message }); }
-});
-
-// ─── APPLE CALENDAR ───────────────────────────────────────────────────────────
-app.get('/api/calendar', async (req, res) => {
-  const calUrl = process.env.APPLE_CALENDAR_URL;
-  if (!calUrl) return res.json({ events:[], note:'Set APPLE_CALENDAR_URL in Railway Variables' });
-  try {
-    const ical = require('node-ical');
-    const httpUrl = calUrl.replace(/^webcal:\/\//i, 'https://');
-    const data   = await ical.async.fromURL(httpUrl);
-    const now    = new Date();
-    const todayY = now.getFullYear(), todayM = now.getMonth(), todayD = now.getDate();
-    const isTodayDate = d => {
-      const dt = new Date(d);
-      return dt.getFullYear()===todayY && dt.getMonth()===todayM && dt.getDate()===todayD;
-    };
-    const events = Object.values(data)
-      .filter(e => e.type==='VEVENT' && e.start && isTodayDate(e.start))
-      .map(e => ({
-        title: e.summary || 'Meeting',
-        start: new Date(e.start).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'}),
-        end:   e.end ? new Date(e.end).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:true,timeZone:'Asia/Kolkata'}) : '',
-        location: e.location || '',
-        allDay: !e.start?.getHours && !e.start?.getMinutes,
-      }))
-      .sort((a,b) => a.start.localeCompare(b.start));
-    res.json({ events });
+    const draft = await generate({ contents: [{ role: 'user', parts: [{ text: prompt }] }], temperature: 0.7, maxOutputTokens: 700, timeout: 15000 });
+    res.json({ draft, subject: `Re: ${emailSubject}`, to: emailFrom });
   } catch (err) {
-    console.error('[Calendar]', err.message);
-    res.json({ events:[], error:err.message });
+    res.status(err.code === 'NOT_CONFIGURED' ? 503 : 500).json({ error: err.code === 'NOT_CONFIGURED' ? 'Gemini not configured' : 'Could not draft a reply right now' });
   }
 });
 
-// ─── NEWS RSS ─────────────────────────────────────────────────────────────────
-app.get('/api/news', async (req, res) => {
+app.post('/api/emails/send-reply', async (req, res) => {
   try {
-    const feeds = [
-      'https://news.google.com/rss/search?q=India+government+administration&hl=en-IN&gl=IN&ceid=IN:en',
-      'https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en',
-    ];
-    let headlines = [];
-    for (const feed of feeds) {
-      try {
-        const { data } = await axios.get(feed, { timeout:8000 });
-        const matches = [...data.matchAll(/<title><!\[CDATA\[([^\]]+)\]\]><\/title>/g)].slice(1);
-        if (!matches.length) {
-          const m2 = [...data.matchAll(/<title>([^<]+)<\/title>/g)].slice(1);
-          headlines = m2.slice(0,10).map(m => m[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>'));
-        } else {
-          headlines = matches.slice(0,10).map(m => m[1]);
-        }
-        if (headlines.length) break;
-      } catch {}
-    }
-    res.json({ headlines });
-  } catch (err) { res.json({ headlines:[], error:err.message }); }
+    await gmail.sendReply(req.body || {});
+    cache.clear();
+    res.json({ success: true });
+  } catch (err) { emailError(res, err); }
 });
 
 // ─── REMINDERS ────────────────────────────────────────────────────────────────
 app.get('/api/reminders', (_req, res) => {
-  res.json(reminders.map(r => ({ id:r.id, message:r.message, fireAt:r.fireAt })));
+  res.json(reminders.map(r => ({ id: r.id, message: r.message, fireAt: r.fireAt })).sort((a, b) => a.fireAt.localeCompare(b.fireAt)));
 });
 
 app.post('/api/reminders', (req, res) => {
-  const { message, delayMs } = req.body;
-  if (!message || !delayMs || delayMs < 0)
-    return res.status(400).json({ error:'Provide message and delayMs' });
-  const id = Date.now().toString();
-  const fireAt = new Date(Date.now() + delayMs).toISOString();
-  scheduleReminder(id, message, fireAt);
+  const { message, delayMs } = req.body || {};
+  const delay = Number(delayMs);
+  if (typeof message !== 'string' || !message.trim() || !Number.isFinite(delay) || delay <= 0 || delay > MAX_TIMEOUT_MS)
+    return res.status(400).json({ error: 'Provide a message and a delayMs between 1 ms and ~24 days' });
+  const id = crypto.randomUUID();
+  const fireAt = new Date(Date.now() + delay).toISOString();
+  const text = clip(message, 200);
+  scheduleReminder(id, text, fireAt);
   persistReminders();
-  res.json({ id, message, fireAt });
+  res.json({ id, message: text, fireAt });
 });
 
 app.delete('/api/reminders/:id', (req, res) => {
-  const r = reminders.find(r => r.id===req.params.id);
-  if (r) { clearTimeout(r.timeout); reminders = reminders.filter(x => x.id!==req.params.id); persistReminders(); }
-  res.json({ success:true });
-});
-
-// ─── REVIEW DASHBOARD ────────────────────────────────────────────────────────
-const DASH_BASE = (process.env.REVIEW_DASHBOARD_API || 'https://reviewdashboard-production.up.railway.app').replace(/\/$/, '');
-const DASH_HEADERS = {
-  'Accept': 'application/json',
-  'Content-Type': 'application/json',
-  'X-Requested-With': 'XMLHttpRequest',
-};
-
-// Debug endpoint — visit /api/debug-dashboard to see raw API responses
-// Tests both /api/ prefix (correct for SPA backends) and no-prefix paths
-app.get('/api/debug-dashboard', async (req, res) => {
-  const today = new Date().toISOString().split('T')[0];
-  const endpoints = [
-    // With /api/ prefix (most likely correct for React SPA + Express)
-    '/api/stats', '/api/tasks/', '/api/tasks/?status=Pending,In_Progress',
-    '/api/meetings', `/api/meetings?date=${today}`,
-    // Without prefix (old attempts — all returned HTML)
-    '/stats', '/tasks/', '/meetings',
-    // Other possible patterns
-    '/api/tasks?status=Pending', '/api/v1/stats',
-  ];
-  const results = {};
-  for (const ep of endpoints) {
-    try {
-      const r = await axios.get(DASH_BASE + ep, { timeout:5000, headers:DASH_HEADERS });
-      const isHTML = typeof r.data === 'string' && r.data.trim().startsWith('<!');
-      results[ep] = { status:r.status, type:typeof r.data, isHTML, isArray:Array.isArray(r.data),
-        length:Array.isArray(r.data)?r.data.length:null,
-        keys:typeof r.data==='object'&&!isHTML?Object.keys(r.data||{}).slice(0,10):null,
-        sample: JSON.stringify(r.data).slice(0,200) };
-    } catch(e) { results[ep] = { error: e.message, status: e.response?.status }; }
-  }
-  res.json(results);
-});
-
-app.get('/api/dashboard-data', async (req, res) => {
-  const today = new Date().toISOString().split('T')[0];
-  // Helper: returns true if response is valid JSON (not SPA HTML)
-  const isValidJSON = d => typeof d !== 'string' || !d.trim().startsWith('<!');
-  try {
-    const [statsRes, tasksRes, meetingsRes] = await Promise.allSettled([
-      axios.get(`${DASH_BASE}/api/stats`,                                          { timeout:7000, headers:DASH_HEADERS }),
-      axios.get(`${DASH_BASE}/api/tasks/?status=Pending%2CIn_Progress&limit=200`, { timeout:7000, headers:DASH_HEADERS }),
-      axios.get(`${DASH_BASE}/api/meetings`,                                       { timeout:7000, headers:DASH_HEADERS }),
-    ]);
-
-    const getRaw = (r) => {
-      if (r.status !== 'fulfilled') return null;
-      const d = r.value.data;
-      // Reject HTML (SPA catch-all) — only accept JSON
-      if (typeof d === 'string' && d.trim().startsWith('<!')) return null;
-      return d;
-    };
-    const stats    = getRaw(statsRes);
-    const tasks    = getRaw(tasksRes);
-    const meetings = getRaw(meetingsRes);
-
-    // Normalise various response shapes
-    const toList = d => Array.isArray(d)?d:(d?.results||d?.data||d?.tasks||d?.items||[]);
-    const taskList    = toList(tasks);
-    const meetingList = toList(meetings);
-
-    // Normalise — try every common field name the Review Dashboard might use
-    // Visit /api/debug-dashboard to see what statsKeys actually are
-    const pending = stats?.pending ?? stats?.pending_tasks ?? stats?.total_pending
-      ?? stats?.Pending ?? stats?.count_pending ?? taskList.length;
-    const overdue = stats?.overdue ?? stats?.overdue_tasks ?? stats?.total_overdue
-      ?? stats?.Overdue ?? stats?.count_overdue
-      ?? taskList.filter(t=>{ const d=t.due_date||t.dueDate||t.deadline||t.due; return d&&new Date(d)<new Date(); }).length;
-    const done    = stats?.completed ?? stats?.done ?? stats?.total_completed ?? stats?.total_done
-      ?? stats?.Completed ?? stats?.count_completed ?? '--';
-    const important = stats?.important ?? stats?.total_important ?? '--';
-    const total   = stats?.total ?? stats?.total_tasks ?? stats?.count ?? '--';
-    const mtgs    = stats?.meetings_today ?? stats?.today_meetings ?? meetingList.length;
-
-    const anyData = stats !== null || tasks !== null || meetings !== null;
-    res.json({
-      connected: anyData,
-      note: anyData ? null : 'Review Dashboard API is returning HTML for all /api/* paths — check /api/debug-dashboard for details',
-      data: anyData ? { pending, overdue, done, important, total, meetings:mtgs,
-        raw: { statsKeys:Object.keys(stats||{}), taskCount:taskList.length, meetingCount:meetingList.length,
-          statsSample: JSON.stringify(stats).slice(0,300) }
-      } : null
-    });
-  } catch (err) {
-    console.error('[Dashboard]', err.message);
-    res.json({ connected:false, note:`Dashboard error: ${err.message}` });
-  }
+  const r = reminders.find(x => x.id === req.params.id);
+  if (r) { clearTimeout(r.timeout); reminders = reminders.filter(x => x.id !== req.params.id); persistReminders(); }
+  res.json({ success: true });
 });
 
 // ─── MEMORY ───────────────────────────────────────────────────────────────────
 app.get('/api/memory', (_req, res) => res.json(loadMemory()));
 
 app.post('/api/memory', (req, res) => {
+  const incoming = req.body?.facts;
+  if (incoming !== undefined && !(Array.isArray(incoming) && incoming.every(f => typeof f === 'string')))
+    return res.status(400).json({ error: 'facts must be an array of strings' });
   const mem = loadMemory();
-  if (req.body.facts) mem.facts = [...new Set([...mem.facts, ...req.body.facts])].slice(-100);
+  if (incoming) mem.facts = [...new Set([...mem.facts, ...incoming.map(f => clip(f, 300)).filter(Boolean)])].slice(-100);
   mem.lastSeen = new Date().toISOString();
   saveMemory(mem);
-  res.json({ success:true });
+  res.json({ success: true });
 });
 
-// ─── ASK GEMINI (REST, no SDK) ───────────────────────────────────────────────
+app.delete('/api/memory/:index', (req, res) => {
+  const mem = loadMemory();
+  const i = Number(req.params.index);
+  if (Number.isInteger(i) && i >= 0 && i < mem.facts.length) { mem.facts.splice(i, 1); saveMemory(mem); }
+  res.json({ success: true, facts: mem.facts });
+});
+
+// ─── DIGEST + BRIEFING ────────────────────────────────────────────────────────
+async function gatherDigest() {
+  const names = ['weather', 'review', 'grievances', 'prayas', 'inbox'];
+  const [w, rv, gr, pr, ib, ag] = await Promise.allSettled([...names.map(n => sources[n]()), loadAgenda()]);
+  const ok = r => (r.status === 'fulfilled' ? r.value : null);
+  return buildDigest({
+    weather: ok(w), review: ok(rv), grievances: ok(gr), prayas: ok(pr), inbox: ok(ib), agenda: ok(ag)?.items || null,
+  });
+}
+const istHour = () => Number(new Date().toLocaleString('en-IN', { hour: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })) % 24;
+const getDigest = () => cache.remember('digest', TTL.digest, gatherDigest).then(r => r.value);
+
+const PERSONA = `You are J.A.R.V.I.S. — Just A Rather Very Intelligent System — personal AI to Jayant Nahata, IAS Officer and District Collector of Dantewada, Chhattisgarh, India.
+PERSONALITY: calm, precise, lightly witty, British register ("Indeed, Sir", "Certainly, Sir"). Always address the user as "Sir".
+FORMATTING: plain prose only — no markdown, asterisks or bullet points. Your words are read aloud.`;
+
+app.get('/api/panels/briefing', aiLimiter, panel(
+  () => `briefing:${istDate()}:${istHour() < 12 ? 'am' : istHour() < 17 ? 'pm' : 'eve'}`,
+  TTL.briefing,
+  async () => {
+    const digest = await gatherDigest();
+    if (!digest.lines.length) {
+      const e = new Error('No data sources are connected yet — add credentials in Railway Variables');
+      e.code = 'NOT_CONFIGURED';
+      throw e;
+    }
+    const fallback = plainBrief(digest, istHour());
+    if (!process.env.GEMINI_API_KEY) return { text: fallback, ai: false, lines: digest.lines };
+    try {
+      const text = await generate({
+        system: PERSONA,
+        contents: [{ role: 'user', parts: [{ text:
+          `Here is the live status for today (${new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'Asia/Kolkata' })}):\n${digest.text}\n\n` +
+          'Give a crisp spoken briefing of at most 110 words. Lead with what most needs my attention today (overdue work, escalations, meetings), mention weather only if it affects the day, and close with one concrete recommendation for the first thing to tackle. Use only the facts above; never invent numbers.' }] }],
+        temperature: 0.5, maxOutputTokens: 400,
+      });
+      return { text: text || fallback, ai: Boolean(text), lines: digest.lines };
+    } catch (err) {
+      console.error('[Briefing]', err.message);
+      return { text: fallback, ai: false, lines: digest.lines };
+    }
+  },
+));
+
+// ─── ASK GEMINI ───────────────────────────────────────────────────────────────
+const asText = v => (typeof v === 'string' ? v : '');
+
 app.post('/api/ask', aiLimiter, async (req, res) => {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return res.status(503).json({
-    response:"The Gemini AI module is offline, Sir. Please set your GEMINI_API_KEY in Railway's environment variables."
+  if (!process.env.GEMINI_API_KEY) return res.status(503).json({
+    response: "The Gemini AI module is offline, Sir. Please set your GEMINI_API_KEY in Railway's environment variables."
   });
 
-  const { query, weatherCtx, emailCtx, history=[], memory=[], calendarCtx, dashCtx } = req.body;
-  if (!query?.trim()) return res.status(400).json({ response:"I didn't catch that, Sir." });
+  const { query, history = [], memory = [] } = req.body || {};
+  if (!asText(query).trim()) return res.status(400).json({ response: "I didn't catch that, Sir." });
 
   try {
     const ist = new Date().toLocaleString('en-IN', {
-      timeZone:'Asia/Kolkata', weekday:'long', year:'numeric',
-      month:'long', day:'numeric', hour:'2-digit', minute:'2-digit',
+      timeZone: 'Asia/Kolkata', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit',
     });
+    let live = '';
+    try { live = (await getDigest()).text; } catch { /* answer without live data rather than fail */ }
 
-    const memFacts = memory.length ? `\nKNOWN CONTEXT:\n${memory.slice(-20).join('\n')}` : '';
+    const facts = (Array.isArray(memory) ? memory : []).map(asText).filter(Boolean).slice(-20);
+    const system = `${PERSONA}
+- MAXIMUM 2-3 short sentences per response unless the user explicitly asks for detail.
+- Answer ANY question on ANY topic; use Google Search grounding for anything current.
+- For questions about my work, schedule, tasks, grievances, JanPrayas, weather or inbox, answer from LIVE STATUS below and never invent figures. If something is not listed there, say you do not have it.
 
-    const systemText = `You are J.A.R.V.I.S. — Just A Rather Very Intelligent System — personal AI to Jayant Nahata, IAS Officer and District Collector of Dantewada, Chhattisgarh, India.
+CURRENT TIME (IST): ${ist}
+${live ? `\nLIVE STATUS:\n${live}\n` : ''}${facts.length ? `\nTHINGS YOU HAVE BEEN ASKED TO REMEMBER:\n${facts.join('\n')}\n` : ''}`;
 
-PERSONALITY:
-- Calm, precise, British-accented: "Indeed, Sir", "Certainly, Sir", "Quite right, Sir"
-- Always address user as "Sir"
-- MAXIMUM 2-3 short sentences per response — be sharp and concise
-- Only expand when user explicitly says "explain in detail" or "give me more"
-- Confident, witty, direct — like Tony Stark's AI
-
-CURRENT STATE:
-- Date/Time (IST): ${ist}
-${weatherCtx ? `- Weather: ${weatherCtx}` : ''}
-${emailCtx   ? `- Inbox: ${emailCtx}`     : ''}
-${calendarCtx? `- Today's calendar: ${calendarCtx}` : ''}
-${dashCtx    ? `- Review Dashboard: ${dashCtx}`     : ''}
-${memFacts}
-
-CAPABILITIES:
-- Answer ANY question on ANY topic — movies, Netflix, sports, cooking, news, science, jokes — everything
-- Use Google Search grounding for real-time information
-- Set reminders when asked ("remind me in X minutes to...")
-- Read and reply to emails intelligently
-- Never refuse — always help
-
-FORMATTING: Plain prose only, no markdown, no asterisks, no bullet points. Words are read aloud.`;
-
-    const contents = [
-      ...history.slice(-6).flatMap(h => ([
-        { role:'user',  parts:[{ text:h.query    }] },
-        { role:'model', parts:[{ text:h.response }] },
-      ])),
-      { role:'user', parts:[{ text:query }] },
-    ];
-
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-    const { data } = await axios.post(url, {
-      system_instruction: { parts:[{ text:systemText }] },
-      tools: [{ googleSearch:{} }],
-      contents,
-      generationConfig: { temperature:0.85, maxOutputTokens:512 },
-    }, { timeout:20000 });
-
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim()
-      || "I'm afraid I received an empty response, Sir.";
-    res.json({ response: text });
+    const turns = (Array.isArray(history) ? history : []).slice(-6).flatMap(h => {
+      const q = asText(h?.query), a = asText(h?.response);
+      return q && a ? [{ role: 'user', parts: [{ text: q.slice(0, 1000) }] }, { role: 'model', parts: [{ text: a.slice(0, 1000) }] }] : [];
+    });
+    const text = await generate({
+      system, grounded: true, temperature: 0.8, maxOutputTokens: 600,
+      contents: [...turns, { role: 'user', parts: [{ text: query.slice(0, 2000) }] }],
+    });
+    res.json({ response: text || "I'm afraid I received an empty response, Sir." });
   } catch (err) {
-    console.error('[Gemini]', err.response?.data||err.message);
-    const d = err.response?.data?.error?.message || err.message;
-    res.status(500).json({ response:`Processing error, Sir: ${d.slice(0,100)}` });
+    console.error('[Gemini]', err.response?.data?.error?.message || err.message);
+    res.status(500).json({ response: "Processing error, Sir. The AI service did not respond." });
   }
 });
 
-// ─── CATCH-ALL ────────────────────────────────────────────────────────────────
-app.get('*', (_req, res) => res.sendFile(path.join(__dirname,'public','index.html')));
-
-app.listen(PORT, () => {
-  console.log(`\n⚡ J.A.R.V.I.S. ONLINE — http://localhost:${PORT}`);
-  console.log(`   Gemini:    ${process.env.GEMINI_API_KEY?'✅':'❌ Set GEMINI_API_KEY'}`);
-  console.log(`   Gmail:     ${process.env.GOOGLE_REFRESH_TOKEN?'✅':'❌ Visit /auth/google'}`);
-  console.log(`   Weather:   ${process.env.OPENWEATHER_API_KEY?'✅':'❌ Set OPENWEATHER_API_KEY'}`);
-  console.log(`   Calendar:  ${process.env.APPLE_CALENDAR_URL?'✅':'❌ Set APPLE_CALENDAR_URL'}`);
-  console.log(`   Dashboard: ${process.env.REVIEW_DASHBOARD_API?'✅':'❌ Set REVIEW_DASHBOARD_API'}\n`);
+// ─── FALLTHROUGH ──────────────────────────────────────────────────────────────
+app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
+app.get('*', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+app.use((err, _req, res, _next) => {
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
+  console.error('[Server]', err.message);
+  res.status(500).json({ error: 'Internal error' });
 });
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    const on = v => (v ? '✅' : '❌');
+    console.log(`\n⚡ J.A.R.V.I.S. ONLINE — http://localhost:${PORT}`);
+    console.log(`   Gemini:     ${on(process.env.GEMINI_API_KEY)}`);
+    console.log(`   Gmail:      ${on(process.env.GOOGLE_REFRESH_TOKEN)}`);
+    console.log(`   Weather:    ${on(process.env.OPENWEATHER_API_KEY)}`);
+    console.log(`   Calendar:   ${on(process.env.APPLE_CALENDAR_URL)}`);
+    console.log(`   Review:     ✅ ${review.base}`);
+    console.log(`   JanPrayas:  ${prayas.configured ? '✅ ' + prayas.base : '❌ set PRAYAS_API'}`);
+    console.log(`   Grievances: ${grievances.configured ? '✅ ' + grievances.base : '❌ set GRIEVANCE_API'}\n`);
+  });
+}
+
+module.exports = app;
