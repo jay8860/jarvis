@@ -45,7 +45,7 @@ function build() {
     ],
     '/rd/api/todos/': [
       { id: 1, title: 'Call SP regarding festival security', due_date: d(-1), priority: 'High', status: 'Open', department_name: null },
-      { id: 2, title: 'Approve leave applications', due_date: d(3), priority: 'Normal', status: 'Open' },
+      { id: 2, title: 'Approve leave applications', due_date: d(3), priority: 'Normal', status: 'Open', reminder_at: `${d(3)}T10:00:00` },
       { id: 3, title: 'Write letter to Director', due_date: null, priority: 'Low', status: 'Open' },
     ],
     '/rd/api/reviews/sessions': [
@@ -88,6 +88,45 @@ function build() {
   };
 }
 
+
+// ── iCloud CalDAV impersonation (mixed XML prefix styles on purpose: servers differ) ──
+function caldavHandler(req, res, url, origin, today, d) {
+  const want = 'Basic ' + Buffer.from('me@icloud.com:app-pass').toString('base64');
+  if (req.headers.authorization !== want) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="x"' }); return res.end(); }
+  const xml = body => { res.writeHead(207, { 'Content-Type': 'application/xml' }); res.end(`<?xml version="1.0" encoding="UTF-8"?>${body}`); };
+  const ymd = x => x.replace(/-/g, '');
+  const vcal = items => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mock//EN\r\n${items}END:VCALENDAR\r\n`;
+  const todo = (uid, lines) => `BEGIN:VTODO\r\nUID:${uid}\r\n${lines}\r\nEND:VTODO\r\n`;
+  const p = url.pathname;
+
+  if (p === '/caldav/') return xml(`<D:multistatus xmlns:D="DAV:"><D:response><D:href>/caldav/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/caldav/principal/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`);
+  if (p === '/caldav/principal/') return xml(`<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><response><href>/caldav/principal/</href><propstat><prop><C:calendar-home-set><href>${origin}/caldav/home/</href></C:calendar-home-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`);
+  if (p === '/caldav/home/') {
+    const cal = (href, name, comps) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>${name}</d:displayname><c:supported-calendar-component-set>${comps.map(c => `<c:comp name="${c}"/>`).join('')}</c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+    return xml(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/caldav/home/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>${cal('/caldav/home/reminders/', 'Reminders', ['VTODO'])}${cal('/caldav/home/work/', 'Work', ['VEVENT'])}${cal('/caldav/home/noise/', 'Holidays', ['VEVENT'])}</d:multistatus>`);
+  }
+  const wrap = data => `<d:response><d:href>${p}1.ics</d:href><d:propstat><d:prop><c:calendar-data>${data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const ms = inner => xml(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${inner}</d:multistatus>`);
+  if (p === '/caldav/home/reminders/') {
+    return ms([
+      wrap(esc(vcal(todo('r1', `SUMMARY:Send ATR on Roads & Bridges\r\nDUE;VALUE=DATE:${ymd(d(-1))}\r\nPRIORITY:1\r\nSTATUS:NEEDS-ACTION`)))),
+      wrap(esc(vcal(todo('r2', `SUMMARY:Call SP about security\r\nDUE;TZID=Asia/Kolkata:${ymd(today)}T170000\r\nSTATUS:NEEDS-ACTION`)))),
+      wrap(esc(vcal(todo('r3', `SUMMARY:Prepare Republic Day plan\r\nDUE;VALUE=DATE:${ymd(d(5))}\r\nPRIORITY:5`)))),
+      wrap(esc(vcal(todo('r4', 'SUMMARY:Buy a gift\r\nSTATUS:NEEDS-ACTION')))),
+      wrap(esc(vcal(todo('r5', `SUMMARY:Already done\r\nDUE;VALUE=DATE:${ymd(d(-3))}\r\nSTATUS:COMPLETED\r\nCOMPLETED:${ymd(d(-2))}T100000Z`)))),
+      wrap(esc(vcal(todo('r6', `SUMMARY:Done without status\r\nDUE;VALUE=DATE:${ymd(d(-4))}\r\nCOMPLETED:${ymd(d(-4))}T100000Z`)))),
+      wrap(esc(vcal(todo('r7', `SUMMARY:Far future\r\nDUE;VALUE=DATE:${ymd(d(60))}`)))),
+    ].join(''));
+  }
+  if (p === '/caldav/home/work/') {
+    const ev = `BEGIN:VEVENT\r\nUID:icloud-only\r\nSUMMARY:Site inspection — Barsur\r\nDTSTART;TZID=Asia/Kolkata:${ymd(today)}T143000\r\nDTEND;TZID=Asia/Kolkata:${ymd(today)}T153000\r\nLOCATION:Barsur\r\nEND:VEVENT\r\n`;
+    return ms(wrap(`<![CDATA[${vcal(ev)}]]>`));
+  }
+  if (p === '/caldav/home/noise/') return ms(wrap(esc(vcal(`BEGIN:VEVENT\r\nUID:noise\r\nSUMMARY:Excluded holiday calendar entry\r\nDTSTART;VALUE=DATE:${ymd(today)}\r\nEND:VEVENT\r\n`))));
+  res.writeHead(404); res.end();
+}
+
 function start() {
   const fx = build();
   const hits = [];
@@ -97,6 +136,7 @@ function start() {
     const json = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     const readBody = cb => { let b = ''; req.on('data', c => { b += c; }); req.on('end', () => cb(b ? JSON.parse(b) : {})); };
 
+    if (url.pathname.startsWith('/caldav')) return caldavHandler(req, res, url, `http://127.0.0.1:${server.address().port}`, istDate(), n => addDays(istDate(), n));
     if (url.pathname === '/cal.ics') { res.writeHead(200, { 'Content-Type': 'text/calendar' }); return res.end(fx.ics); }
     if (url.pathname === '/prayas/api/admin/login' && req.method === 'POST') {
       return readBody(b => (b.username === 'admin' && b.password === 'pw' ? json(200, { token: 'prayas-tok', user: {} }) : json(401, { error: 'bad' })));
@@ -121,6 +161,7 @@ function start() {
     const origin = `http://127.0.0.1:${port}`;
     resolve({
       port, origin, hits, fixtures: fx,
+      icloud: { ICLOUD_APPLE_ID: 'me@icloud.com', ICLOUD_APP_PASSWORD: 'app-pass', ICLOUD_CALDAV_URL: `${origin}/caldav`, ICLOUD_EXCLUDE: 'holidays' },
       env: {
         REVIEW_DASHBOARD_API: `${origin}/rd`,
         PRAYAS_API: `${origin}/prayas`, PRAYAS_ADMIN_USER: 'admin', PRAYAS_ADMIN_PASS: 'pw',

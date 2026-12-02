@@ -1,9 +1,9 @@
 import { html, raw, setHtml, $, safeHref, getJson, postJson, ist, parseTimeMinutes, ago, until, dateLabel, plural, wxIcon, donut, trendChart } from './lib.js';
 
 export const state = {};
-export const SOURCES = { weather: 10 * 60e3, review: 5 * 60e3, agenda: 5 * 60e3, grievances: 5 * 60e3, prayas: 5 * 60e3, inbox: 3 * 60e3 };
+export const SOURCES = { weather: 10 * 60e3, review: 5 * 60e3, agenda: 5 * 60e3, reminders: 3 * 60e3, grievances: 5 * 60e3, prayas: 5 * 60e3, inbox: 3 * 60e3 };
 let appStatus = null;
-let reminders = [];
+let timers = [];
 let memory = { facts: [] };
 let links = [];
 let newsCats = [];
@@ -14,7 +14,8 @@ const st = name => state[name] || { status: 'loading' };
 const SETUP = {
   weather: ['Weather isn’t connected', 'Add <code>OPENWEATHER_API_KEY</code> in Railway Variables (free key from openweathermap.org).'],
   inbox: ['Gmail isn’t connected', 'Open <a href="/auth/google">/auth/google</a>, approve access, then add the token it shows as <code>GOOGLE_REFRESH_TOKEN</code>.'],
-  agenda: ['Calendar isn’t connected', 'Add <code>APPLE_CALENDAR_URL</code> (your iCloud public .ics link) in Railway Variables.'],
+  agenda: ['Calendar isn’t connected', 'Add <code>ICLOUD_APPLE_ID</code> and <code>ICLOUD_APP_PASSWORD</code> (or a public <code>APPLE_CALENDAR_URL</code>) in Railway Variables.'],
+  reminders: ['Apple Reminders aren’t connected', 'Add <code>ICLOUD_APPLE_ID</code> and <code>ICLOUD_APP_PASSWORD</code> — the same two values your Review Dashboard already uses.'],
   prayas: ['JanPrayas isn’t connected', 'Add <code>PRAYAS_API</code> (your JanPrayas site URL). Optionally <code>PRAYAS_ADMIN_USER</code> / <code>PRAYAS_ADMIN_PASS</code> to see items awaiting your action.'],
   grievances: ['Grievance system isn’t connected', 'Add <code>GRIEVANCE_API</code>, <code>GRIEVANCE_USER</code> and <code>GRIEVANCE_PASS</code> in Railway Variables.'],
   review: ['Review Dashboard isn’t reachable', 'Check <code>REVIEW_DASHBOARD_API</code> in Railway Variables.'],
@@ -45,7 +46,7 @@ export async function loadNews(cat = newsCat) {
   await loadSource('news', `/api/panels/news?cat=${encodeURIComponent(cat)}`);
 }
 export async function loadReminders() {
-  try { reminders = await getJson('/api/reminders'); } catch { /* keep last */ }
+  try { timers = await getJson('/api/reminders'); } catch { /* keep last */ }
   renderReminders();
 }
 export async function loadMemory() {
@@ -59,7 +60,7 @@ export async function initStatic() {
   $('#openBanner').hidden = !appStatus || appStatus.protected !== false;
   try { links = await getJson('/api/panels/links'); } catch { links = []; }
   try { newsCats = await getJson('/api/news/categories'); } catch { newsCats = []; }
-  renderLinks(); renderNewsTabs(); renderChips();
+  renderLinks(); renderNewsTabs(); renderChips(); renderSetup();
 }
 
 export async function refreshAll({ force = false } = {}) {
@@ -121,14 +122,16 @@ function nextEvent(A) {
 }
 
 export function renderKpis() {
-  const R = st('review'), A = st('agenda'), G = st('grievances'), P = st('prayas'), I = st('inbox');
+  const R = st('review'), A = st('agenda'), G = st('grievances'), P = st('prayas'), I = st('inbox'), RM = st('reminders');
   const t = ist();
+  const remDue = RM.data ? RM.data.counts.overdue + RM.data.counts.today : undefined;
   const note = s => (s.status === 'off' ? 'not connected' : s.status === 'loading' ? 'loading…' : 'unavailable');
   const todays = A.data ? A.data.items.filter(e => e.date === t.date) : null;
   const next = nextEvent(A.data);
   const tiles = [
     { label: 'Overdue tasks', v: R.data?.stats.overdue, sub: R.data ? `of ${num(R.data.stats.pending)} open` : note(R), tone: R.data ? tone(R.data.stats.overdue) : '', href: '#governance' },
     { label: 'Due today', v: R.data?.stats.dueToday, sub: R.data ? `${num(R.data.stats.important)} high priority open` : note(R), tone: R.data ? (R.data.stats.dueToday > 0 ? 'amber' : 'green') : '', href: '#governance' },
+    { label: 'Reminders due', v: remDue, sub: RM.data ? `${RM.data.counts.overdue} overdue · ${RM.data.counts.upcoming} coming up` : note(RM), tone: RM.data ? (RM.data.counts.overdue > 0 ? 'red' : remDue > 0 ? 'amber' : 'green') : '', href: '#today' },
     { label: 'On your calendar', v: todays?.length, sub: todays ? (next ? `Next ${next.time} · ${next.title}` : todays.length ? 'nothing more today' : 'a clear day') : note(A), tone: todays ? 'blue' : '', href: '#today' },
     { label: 'Grievances past SLA', v: G.data?.stats.overdue, sub: G.data ? `${G.data.stats.pending} open · ${G.data.stats.escalated} escalated` : note(G), tone: G.data ? tone(G.data.stats.overdue) : '', href: '#citizens' },
     P.data?.actionItems
@@ -153,6 +156,9 @@ export function renderAttention() {
     const rv = R.reviews[0];
     if (rv && (new Date(rv.date) - new Date(t.date)) / 86400000 <= 2) items.push({ tone: 'blue', title: `Review: ${rv.program}`, detail: `${dateLabel(rv.date, t.date)}${rv.department ? ' · ' + rv.department : ''} · ${plural(rv.openActionPoints, 'open action point')}`, href: '#governance' });
   }
+  const RM = st('reminders').data;
+  if (RM && RM.counts.overdue > 0) items.push({ tone: 'red', title: `${plural(RM.counts.overdue, 'Apple reminder')} overdue`, detail: RM.items.find(i => i.overdue)?.title || '', href: '#today' });
+  if (RM && RM.counts.today > 0) items.push({ tone: 'amber', title: `${plural(RM.counts.today, 'reminder')} due today`, detail: RM.items.filter(i => i.today).slice(0, 2).map(i => i.title).join(' · '), href: '#today' });
   const next = nextEvent(A);
   if (next) items.push({ tone: 'blue', title: `Next: ${next.title}`, detail: `${next.time}${next.location ? ' · ' + next.location : ''}`, href: '#today' });
   if (G) {
@@ -177,9 +183,9 @@ export function renderAttention() {
   }
   const order = { red: 0, amber: 1, blue: 2 };
   items.sort((a, b) => order[a.tone] - order[b.tone]);
-  const loaded = ['review', 'agenda', 'grievances', 'prayas', 'inbox', 'weather'].some(k => st(k).data);
+  const loaded = ['review', 'agenda', 'grievances', 'prayas', 'inbox', 'weather', 'reminders'].some(k => st(k).data);
   const el = $('#b-attention');
-  if (!loaded) return setHtml(el, ['review', 'agenda', 'grievances', 'prayas', 'inbox', 'weather'].every(k => st(k).status !== 'loading') ? empty('🔌', 'No data sources are connected yet.') : SKEL);
+  if (!loaded) return setHtml(el, ['review', 'agenda', 'grievances', 'prayas', 'inbox', 'weather', 'reminders'].every(k => st(k).status !== 'loading') ? empty('🔌', 'No data sources are connected yet.') : SKEL);
   setHtml($('#m-attention'), html`${items.length ? plural(items.length, 'item') : ''}`);
   setHtml(el, items.length ? html`${items.slice(0, 9).map(i => html`<a class="attn ${i.tone}" href="${i.href}"><span><b>${i.title}</b>${i.detail ? html`<small>${i.detail}</small>` : ''}</span></a>`)}` : empty('✅', 'All clear — nothing needs you right now.'));
 }
@@ -219,10 +225,51 @@ export function renderAgenda() {
 }
 
 export function renderReminders() {
-  setHtml($('#m-reminders'), html`${reminders.length ? plural(reminders.length, 'active reminder') : ''}`);
-  setHtml($('#b-reminders'), reminders.length ? html`<div class="list">${reminders.map(r => html`<div class="row"><span style="font-size:18px">⏰</span>
+  const A = st('reminders'), R = st('review').data, t = ist().date;
+  const rows = items => html`<div class="list">${items.map(i => html`<div class="row"><span class="ring ${i.overdue ? 'red' : i.today ? 'amber' : ''}" aria-hidden="true"></span>
+    <div class="main"><div class="t">${i.title}</div><div class="s">${[i.list, i.priority && i.priority + ' priority', i.notes].filter(Boolean).join(' · ')}</div></div>
+    <div class="end">${i.due ? html`<span class="badge ${i.overdue ? 'red' : i.today ? 'amber' : ''}">${dateLabel(i.due, t)}${i.time ? ' · ' + i.time : ''}</span>` : ''}</div></div>`)}</div>`;
+
+  let apple;
+  if (A.status === 'loading' && !A.data) apple = SKEL;
+  else if (A.status === 'off') { const [h, d] = SETUP.reminders; apple = raw(`<div class="setup"><b>${h}</b><br>${d}</div>`); }
+  else if (!A.data) apple = html`<div class="errbox"><span>⚠ ${A.error || 'Could not load.'}</span><button class="btn sm" data-action="retry" data-src="reminders">Retry</button></div>`;
+  else {
+    const d = A.data, od = d.items.filter(i => i.overdue), td = d.items.filter(i => i.today), up = d.items.filter(i => i.due && i.due > t), nd = d.items.filter(i => !i.due);
+    apple = html`${od.length ? html`<div class="sub-h" style="color:var(--red)">Overdue · ${od.length}</div>${rows(od)}` : ''}
+      ${td.length ? html`<div class="sub-h">Today · ${td.length}</div>${rows(td)}` : ''}
+      ${up.length ? html`<div class="sub-h">Next 14 days · ${up.length}</div>${rows(up)}` : ''}
+      ${!od.length && !td.length && !up.length ? empty('🎉', 'No Apple reminders due in the next two weeks.') : ''}
+      ${nd.length ? html`<div class="sub-h">No date · ${d.counts.undated}</div>${rows(nd.slice(0, 4))}${d.counts.undated > 4 ? html`<p class="muted" style="margin-top:6px">+ ${d.counts.undated - 4} more</p>` : ''}` : ''}`;
+  }
+
+  const todoRem = R?.todoReminders || [];
+  const rem = timers.length ? html`<div class="sub-h">Set with Jarvis</div><div class="list">${timers.map(r => html`<div class="row"><span style="font-size:18px">⏰</span>
     <div class="main"><div class="t">${r.message}</div><div class="s">${until(r.fireAt)} · ${new Date(r.fireAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' })}</div></div>
-    <button class="btn sm ghost" data-action="delrem" data-id="${r.id}" aria-label="Delete reminder">✕</button></div>`)}</div>` : empty('🔔', 'No reminders. Add one below — or just tell Jarvis.'));
+    <button class="btn sm ghost" data-action="delrem" data-id="${r.id}" aria-label="Delete reminder">✕</button></div>`)}</div>` : '';
+  const fromTodos = todoRem.length ? html`<div class="sub-h">From your to-do list</div><div class="list">${todoRem.map(x => html`<div class="row"><span style="font-size:18px">🔔</span><div class="main"><div class="t">${x.title}</div></div><div class="end"><span class="badge">${dateLabel(x.date, t)}${x.time ? ' · ' + x.time : ''}</span></div></div>`)}</div>` : '';
+
+  const due = A.data ? A.data.counts.overdue + A.data.counts.today : 0;
+  setHtml($('#m-reminders'), html`${due ? `${due} due` : ''}`);
+  setHtml($('#b-reminders'), html`${apple}${fromTodos}${rem}`);
+}
+
+// Plain-language checklist of what is still unconnected, straight from the server.
+export function renderSetup() {
+  const el = $('#setupCard');
+  const steps = appStatus?.setup || [];
+  const todo = steps.filter(x => !x.done);
+  el.hidden = !todo.length;
+  if (!todo.length) return;
+  const done = steps.length - todo.length;
+  const keepOpen = el.dataset.open !== 'no';
+  const ordered = [...todo].sort((a, b) => b.required - a.required);
+  setHtml(el, html`<details class="setup-card" ${keepOpen ? 'open' : ''}><summary><b>Finish setting up</b> <span class="muted">${done} of ${steps.length} done</span>
+    <span class="bar" style="width:120px;display:inline-block;vertical-align:middle;margin-left:10px"><i style="width:${(done / steps.length) * 100}%"></i></span></summary>
+    <div class="steps">${ordered.map(x => html`<div class="step"><div class="step-h"><span class="ring ${x.required ? 'red' : ''}"></span><b>${x.title}</b>${x.required ? html`<span class="badge red">important</span>` : html`<span class="badge">optional</span>`}</div>
+      ${x.why ? html`<p class="muted">${x.why}</p>` : ''}<p>${x.how}</p>
+      ${x.vars.length ? html`<p class="s">Add in Railway → Variables: ${x.vars.map(v => html`<code>${v}</code> `)}</p>` : ''}</div>`)}</div></details>`);
+  el.querySelector('details').addEventListener('toggle', e => { el.dataset.open = e.target.open ? 'yes' : 'no'; });
 }
 
 export function renderTodos() {
@@ -369,7 +416,8 @@ export function renderMemory() {
 // ───────── dispatch ─────────
 const RENDER = {
   weather: [renderWeather, renderHero, renderAttention],
-  review: [renderGovernance, renderTodos, renderHero, renderAttention],
+  review: [renderGovernance, renderTodos, renderReminders, renderHero, renderAttention],
+  reminders: [renderReminders, renderAttention],
   agenda: [renderAgenda, renderHero, renderAttention],
   grievances: [renderGrievances, renderAttention],
   prayas: [renderPrayas, renderAttention],

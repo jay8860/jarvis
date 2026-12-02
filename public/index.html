@@ -41,6 +41,8 @@
     <a href="#inbox">Inbox</a><a href="#news">News</a><a href="#weather">Weather</a><a href="#links">Links</a>
   </nav>
 
+  <section id="setupCard" class="setup-wrap" hidden></section>
+
   <section class="sec" id="overview" style="margin-top:0">
     <div class="grid">
       <article class="card c8">
@@ -59,8 +61,8 @@
     <div class="grid">
       <article class="card c7"><div class="card-h"><h3>📅 Schedule</h3><span class="meta" id="m-agenda"></span></div><div class="card-b scroll" id="b-agenda"></div></article>
       <article class="card c5">
-        <div class="card-h"><h3>⏰ Reminders</h3><span class="meta" id="m-reminders"></span></div>
-        <div class="card-b"><div id="b-reminders"></div>
+        <div class="card-h"><h3>⏰ Reminders · Apple &amp; Jarvis</h3><span class="meta" id="m-reminders"></span></div>
+        <div class="card-b"><div id="b-reminders" class="rem-scroll"></div>
           <form class="inline-form" id="remForm" autocomplete="off">
             <input class="input" id="remText" placeholder="Remind me to…" maxlength="200" required aria-label="Reminder text">
             <input class="input" id="remNum" type="number" min="1" max="999" value="30" style="width:78px;flex:none" aria-label="Amount">

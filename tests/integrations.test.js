@@ -158,7 +158,7 @@ test('Agenda still works from the planner alone when no ICS feed is configured',
 });
 
 test('Briefing falls back to a factual digest when Gemini is not configured', async () => {
-  const s = await startServer(up.env);
+  const s = await startServer({ ...up.env, ...up.icloud });
   try {
     const r = await s.get('/api/panels/briefing');
     assert.strictEqual(r.ok, true, JSON.stringify(r));
@@ -166,7 +166,8 @@ test('Briefing falls back to a factual digest when Gemini is not configured', as
     assert.match(r.data.text, /12 open tasks, 2 overdue/);
     assert.match(r.data.text, /31 open, 5 past SLA/);
     assert.match(r.data.text, /Most overdue: "Submit PMGSY road completion report"/);
-    assert.ok(r.data.lines.length >= 4);
+    assert.match(r.data.text, /Apple Reminders: 1 overdue and 1 due today/);
+    assert.ok(r.data.lines.length >= 5);
   } finally { s.stop(); }
 });
 
@@ -185,4 +186,86 @@ test('Quick links include configured services and sanitise custom ones', async (
     assert.ok(names.includes('Life Atlas'));
     assert.ok(!names.includes('Evil'), 'non-http(s) URLs are dropped');
   } finally { s.stop(); }
+});
+
+test('Apple Reminders come from iCloud CalDAV: open items only, bucketed, with decoded text', async () => {
+  const s = await startServer(up.icloud);
+  try {
+    const r = await s.get('/api/panels/reminders');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const d = r.data;
+    assert.deepStrictEqual(d.lists, ['Reminders']);
+    assert.strictEqual(d.counts.overdue, 1);
+    assert.strictEqual(d.counts.today, 1);
+    assert.strictEqual(d.counts.upcoming, 1);
+    assert.strictEqual(d.counts.undated, 1);
+    assert.strictEqual(d.counts.total, 5, 'completed items excluded, far-future still counted in total');
+    assert.deepStrictEqual(d.items.map(i => i.title), ['Send ATR on Roads & Bridges', 'Call SP about security', 'Prepare Republic Day plan', 'Buy a gift'],
+      'sorted by due date; completed (by STATUS or COMPLETED) and >14-day items hidden; undated last');
+    assert.strictEqual(d.items[0].overdue, true);
+    assert.strictEqual(d.items[0].priority, 'High');
+    assert.strictEqual(d.items[1].time, '05:00 PM');
+    assert.strictEqual(d.items[1].today, true);
+  } finally { s.stop(); }
+});
+
+test('Wrong iCloud app password is reported in plain words', async () => {
+  const s = await startServer({ ...up.icloud, ICLOUD_APP_PASSWORD: 'nope' });
+  try {
+    const r = await s.get('/api/panels/reminders');
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.configured, true);
+    assert.match(r.error, /rejected the Apple ID or app-specific password/);
+  } finally { s.stop(); }
+});
+
+test('Agenda includes iCloud events (excluded calendars skipped) and merges with the planner', async () => {
+  const s = await startServer({ ...up.icloud, REVIEW_DASHBOARD_API: up.env.REVIEW_DASHBOARD_API });
+  try {
+    const r = await s.get('/api/panels/agenda');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    const titles = r.data.items.filter(e => e.date === today()).map(e => e.title);
+    assert.ok(titles.includes('Site inspection — Barsur'), titles.join('|'));
+    assert.ok(!titles.some(t => /Excluded holiday/.test(t)), 'ICLOUD_EXCLUDE honoured');
+    assert.ok(titles.includes('District Level Review Meeting'), 'planner events still present');
+    assert.strictEqual(r.data.items.find(e => e.title === 'Site inspection — Barsur').time, '02:30 PM');
+  } finally { s.stop(); }
+});
+
+test('Review Dashboard to-do reminders are shown as written, without timezone shifting', async () => {
+  const s = await startServer({ REVIEW_DASHBOARD_API: up.env.REVIEW_DASHBOARD_API });
+  try {
+    const r = await s.get('/api/panels/review');
+    assert.deepStrictEqual(r.data.todoReminders, [{ id: 2, title: 'Approve leave applications', date: addDays(today(), 3), time: '10:00 AM' }]);
+  } finally { s.stop(); }
+});
+
+test('Status carries a plain-language setup checklist that reflects what is configured', async () => {
+  const bare = await startServer();
+  const full = await startServer({ ...up.icloud, JARVIS_AUTH_USER: 'u', JARVIS_AUTH_PASS: 'p', GEMINI_API_KEY: 'k' });
+  try {
+    const step = (st, id) => st.setup.find(x => x.id === id);
+    const a = await bare.get('/api/status');
+    assert.strictEqual(step(a, 'auth').done, false);
+    assert.strictEqual(step(a, 'icloud').done, false);
+    assert.ok(step(a, 'auth').required && step(a, 'auth').how.length > 20);
+    assert.deepStrictEqual(step(a, 'icloud').vars, ['ICLOUD_APPLE_ID', 'ICLOUD_APP_PASSWORD']);
+    const b = await full.get('/api/status', { Authorization: 'Basic ' + Buffer.from('u:p').toString('base64') });
+    assert.strictEqual(step(b, 'auth').done, true);
+    assert.strictEqual(step(b, 'icloud').done, true);
+    assert.strictEqual(step(b, 'gemini').done, true);
+    assert.strictEqual(b.integrations.icloud, true);
+  } finally { bare.stop(); full.stop(); }
+});
+
+test('A Railway volume is detected automatically as persistent storage', async () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const vol = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-vol-'));
+  const s = await startServer({ DATA_DIR: '', RAILWAY_VOLUME_MOUNT_PATH: vol });
+  try {
+    assert.strictEqual((await s.get('/api/status')).persistent, true);
+    await s.post('/api/memory', { facts: ['kept on the volume'] });
+    assert.ok(fs.existsSync(path.join(vol, 'jarvis_memory.json')));
+    assert.strictEqual((await s.get('/api/status')).setup.find(x => x.id === 'storage').done, true);
+  } finally { s.stop(); fs.rmSync(vol, { recursive: true, force: true }); }
 });

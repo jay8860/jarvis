@@ -16,6 +16,8 @@ const { createGrievances }      = require('./lib/integrations/grievances');
 const { createWeather }         = require('./lib/integrations/weather');
 const { createCalendar }        = require('./lib/integrations/calendar');
 const { createGmail }           = require('./lib/integrations/gmail');
+const { createCalDav }          = require('./lib/integrations/caldav');
+const { buildSetup }            = require('./lib/setup');
 const news = require('./lib/integrations/news');
 
 const app  = express();
@@ -76,7 +78,10 @@ app.use('/api/', apiLimiter);
 // ─── PERSISTENT DATA (memory + reminders) ────────────────────────────────────
 // DATA_DIR must point at a mounted volume in production (e.g. a Railway Volume)
 // or this data is wiped on every redeploy/restart.
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+// A Railway Volume announces itself through RAILWAY_VOLUME_MOUNT_PATH, so no setting is needed.
+const PERSIST_DIR = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH;
+const PERSISTENT = Boolean(PERSIST_DIR);
+const DATA_DIR = PERSIST_DIR || path.join(__dirname, 'data');
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 
 const MEMORY_FILE    = path.join(DATA_DIR, 'jarvis_memory.json');
@@ -183,10 +188,11 @@ const review     = createReviewDashboard();
 const prayas     = createPrayas();
 const grievances = createGrievances();
 const weather    = createWeather();
-const calendar   = createCalendar();
+const caldav     = createCalDav();
+const calendar   = createCalendar(process.env, caldav);
 const gmail      = createGmail(oauth2Client);
 
-const TTL = { weather: 10 * 60e3, news: 15 * 60e3, agenda: 5 * 60e3, review: 5 * 60e3, prayas: 5 * 60e3,
+const TTL = { weather: 10 * 60e3, news: 15 * 60e3, agenda: 5 * 60e3, reminders: 3 * 60e3, review: 5 * 60e3, prayas: 5 * 60e3,
   grievances: 5 * 60e3, inbox: 2 * 60e3, briefing: 30 * 60e3, digest: 2 * 60e3 };
 
 const sources = {
@@ -196,6 +202,7 @@ const sources = {
   grievances: () => cache.remember('grievances', TTL.grievances, () => grievances.fetchOverview()).then(r => r.value),
   inbox:      () => cache.remember('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)).then(r => r.value),
   calendar:   () => cache.remember('calendar',   TTL.agenda,     () => calendar.fetchAgenda(7)).then(r => r.value),
+  reminders:  () => cache.remember('reminders',  TTL.reminders,  () => caldav.fetchReminders()).then(r => r.value),
 };
 
 // Calendar feed + Review Dashboard planner, merged. The planner can itself sync from the
@@ -249,6 +256,7 @@ app.get('/api/panels/prayas',     panel('prayas',     TTL.prayas,     () => pray
 app.get('/api/panels/grievances', panel('grievances', TTL.grievances, () => grievances.fetchOverview()));
 app.get('/api/panels/inbox',      panel('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)));
 app.get('/api/panels/agenda',     panel('agenda',     TTL.agenda,     loadAgenda));
+app.get('/api/panels/reminders',  panel('reminders',  TTL.reminders,  () => caldav.fetchReminders()));
 app.get('/api/panels/news', panel(
   req => `news:${req.query.cat || 'india'}`, TTL.news, req => news.fetchCategory(String(req.query.cat || 'india')),
 ));
@@ -277,11 +285,14 @@ app.get('/api/status', (_req, res) => {
   res.json({
     status: 'online',
     protected: AUTH_ON,
+    persistent: PERSISTENT,
+    setup: buildSetup(process.env, { authOn: AUTH_ON, persistent: PERSISTENT }),
     integrations: {
       gemini:     Boolean(process.env.GEMINI_API_KEY),
       gmail:      gmail.connected(),
       weather:    Boolean(process.env.OPENWEATHER_API_KEY),
-      calendar:   Boolean(process.env.APPLE_CALENDAR_URL),
+      calendar:   Boolean(process.env.APPLE_CALENDAR_URL) || caldav.configured,
+      icloud:     caldav.configured,
       review:     true,
       prayas:     prayas.configured,
       grievances: grievances.configured,
@@ -380,11 +391,11 @@ app.delete('/api/memory/:index', (req, res) => {
 
 // ─── DIGEST + BRIEFING ────────────────────────────────────────────────────────
 async function gatherDigest() {
-  const names = ['weather', 'review', 'grievances', 'prayas', 'inbox'];
-  const [w, rv, gr, pr, ib, ag] = await Promise.allSettled([...names.map(n => sources[n]()), loadAgenda()]);
+  const names = ['weather', 'review', 'grievances', 'prayas', 'inbox', 'reminders'];
+  const [w, rv, gr, pr, ib, rm, ag] = await Promise.allSettled([...names.map(n => sources[n]()), loadAgenda()]);
   const ok = r => (r.status === 'fulfilled' ? r.value : null);
   return buildDigest({
-    weather: ok(w), review: ok(rv), grievances: ok(gr), prayas: ok(pr), inbox: ok(ib), agenda: ok(ag)?.items || null,
+    weather: ok(w), review: ok(rv), grievances: ok(gr), prayas: ok(pr), inbox: ok(ib), reminders: ok(rm), agenda: ok(ag)?.items || null,
   });
 }
 const istHour = () => Number(new Date().toLocaleString('en-IN', { hour: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })) % 24;
@@ -481,6 +492,8 @@ if (require.main === module) {
     console.log(`   Gmail:      ${on(process.env.GOOGLE_REFRESH_TOKEN)}`);
     console.log(`   Weather:    ${on(process.env.OPENWEATHER_API_KEY)}`);
     console.log(`   Calendar:   ${on(process.env.APPLE_CALENDAR_URL)}`);
+    console.log(`   iCloud:     ${on(caldav.configured)}  (Reminders + calendar)`);
+    console.log(`   Storage:    ${PERSISTENT ? '✅ ' + DATA_DIR : '❌ not persistent — add a Railway Volume'}`);
     console.log(`   Review:     ✅ ${review.base}`);
     console.log(`   JanPrayas:  ${prayas.configured ? '✅ ' + prayas.base : '❌ set PRAYAS_API'}`);
     console.log(`   Grievances: ${grievances.configured ? '✅ ' + grievances.base : '❌ set GRIEVANCE_API'}\n`);

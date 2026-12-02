@@ -70,3 +70,15 @@ test('reminder phrases parse in either word order, with number words and fractio
   assert.strictEqual(parseReminder('what is the weather in 10 minutes'), null, 'no "remind" → not a reminder');
   assert.strictEqual(parseReminder('remind me to eat'), null, 'no time → left for the AI');
 });
+
+test('Apple Reminder due dates: date-only, UTC, floating (India) and named zones', () => {
+  const { parseDue } = require('../lib/integrations/caldav');
+  assert.deepStrictEqual(parseDue({ params: { VALUE: 'DATE' }, val: '20261201' }), { date: '2026-12-01', time: '' });
+  assert.deepStrictEqual(parseDue('20261202T170000'), { date: '2026-12-02', time: '05:00 PM' }, 'floating = India wall time');
+  assert.deepStrictEqual(parseDue({ params: { TZID: 'Asia/Kolkata' }, val: '20261202T090000' }), { date: '2026-12-02', time: '09:00 AM' });
+  assert.deepStrictEqual(parseDue('20261202T113000Z'), { date: '2026-12-02', time: '05:00 PM' }, '11:30 UTC is 17:00 IST');
+  assert.deepStrictEqual(parseDue('20261201T210000Z'), { date: '2026-12-02', time: '02:30 AM' }, 'crosses midnight into the next IST day');
+  assert.deepStrictEqual(parseDue({ params: { TZID: 'America/New_York' }, val: '20261202T090000' }), { date: '2026-12-02', time: '07:30 PM' }, '9am New York (EST) = 19:30 IST');
+  assert.strictEqual(parseDue(undefined), null);
+  assert.strictEqual(parseDue('garbage'), null);
+});
