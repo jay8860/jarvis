@@ -18,6 +18,7 @@ const { createCalendar }        = require('./lib/integrations/calendar');
 const { createGmail }           = require('./lib/integrations/gmail');
 const { createCalDav }          = require('./lib/integrations/caldav');
 const { buildSetup }            = require('./lib/setup');
+const { parsePushed, shape }    = require('./lib/reminders');
 const news = require('./lib/integrations/news');
 
 const app  = express();
@@ -36,8 +37,14 @@ function timingSafeEqual(a, b) {
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
+const INGEST_PATH = '/api/ingest/reminders';
 if (AUTH_ON) {
   app.use((req, res, next) => {
+    // The iPhone Shortcut can't type a password; it carries a long private token instead — for this one path only.
+    if (req.method === 'POST' && req.path === INGEST_PATH) {
+      const given = String(req.query.token || req.headers['x-ingest-token'] || '');
+      if (given && timingSafeEqual(given, INGEST_TOKEN)) return next();
+    }
     const hdr = req.headers.authorization || '';
     if (hdr.startsWith('Basic ')) {
       const decoded = Buffer.from(hdr.slice(6), 'base64').toString('utf8');
@@ -84,8 +91,20 @@ const PERSISTENT = Boolean(PERSIST_DIR);
 const DATA_DIR = PERSIST_DIR || path.join(__dirname, 'data');
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 
+const PUSHED_FILE    = path.join(DATA_DIR, 'apple_reminders_pushed.json');
+const TOKEN_FILE     = path.join(DATA_DIR, 'ingest_token.txt');
 const MEMORY_FILE    = path.join(DATA_DIR, 'jarvis_memory.json');
 const REMINDERS_FILE = path.join(DATA_DIR, 'jarvis_reminders.json');
+
+// Private sync token for the iPhone Shortcut. Generated once and kept on the volume; INGEST_TOKEN overrides it.
+const INGEST_TOKEN = (() => {
+  if (process.env.INGEST_TOKEN) return process.env.INGEST_TOKEN;
+  try { const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); if (t) return t; } catch {}
+  const t = crypto.randomBytes(24).toString('hex');
+  try { fs.writeFileSync(TOKEN_FILE, t, { mode: 0o600 }); } catch {}
+  return t;
+})();
+const readPushed = () => { try { return JSON.parse(fs.readFileSync(PUSHED_FILE, 'utf8')); } catch { return null; } };
 
 function loadMemory() {
   try { return JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8')); }
@@ -202,7 +221,7 @@ const sources = {
   grievances: () => cache.remember('grievances', TTL.grievances, () => grievances.fetchOverview()).then(r => r.value),
   inbox:      () => cache.remember('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)).then(r => r.value),
   calendar:   () => cache.remember('calendar',   TTL.agenda,     () => calendar.fetchAgenda(7)).then(r => r.value),
-  reminders:  () => cache.remember('reminders',  TTL.reminders,  () => caldav.fetchReminders()).then(r => r.value),
+  reminders:  () => cache.remember('reminders',  TTL.reminders,  loadAppleReminders).then(r => r.value),
 };
 
 // Calendar feed + Review Dashboard planner, merged. The planner can itself sync from the
@@ -236,6 +255,18 @@ async function loadAgenda() {
   return { items: list, status };
 }
 
+// iCloud first; the iPhone-pushed copy covers accounts whose Reminders Apple does not expose over CalDAV.
+async function loadAppleReminders() {
+  const pushed = readPushed();
+  let problem = null;
+  if (caldav.configured) {
+    try { return { ...(await caldav.fetchReminders()), source: 'icloud' }; } catch (err) { problem = err; }
+  }
+  if (pushed) return { ...shape(pushed.items), source: 'shortcut', syncedAt: pushed.syncedAt, icloudProblem: problem ? clip(problem.message, 200) : null };
+  if (problem) throw problem;
+  const e = new Error('Apple Reminders are not connected'); e.code = 'NOT_CONFIGURED'; throw e;
+}
+
 function panel(keyFn, ttlMs, loader) {
   return async (req, res) => {
     try {
@@ -244,7 +275,7 @@ function panel(keyFn, ttlMs, loader) {
       res.json({ ok: true, data: r.value, fetchedAt: r.fetchedAt, stale: r.stale, ...(r.stale ? { warning: r.error } : {}) });
     } catch (err) {
       res.status(err.code === 'BAD_CATEGORY' ? 400 : 200).json({
-        ok: false, configured: err.code !== 'NOT_CONFIGURED', error: clip(err.message, 200),
+        ok: false, configured: err.code !== 'NOT_CONFIGURED', code: err.code, error: clip(err.message, 200),
       });
     }
   };
@@ -256,7 +287,7 @@ app.get('/api/panels/prayas',     panel('prayas',     TTL.prayas,     () => pray
 app.get('/api/panels/grievances', panel('grievances', TTL.grievances, () => grievances.fetchOverview()));
 app.get('/api/panels/inbox',      panel('inbox',      TTL.inbox,      () => gmail.fetchInbox(10)));
 app.get('/api/panels/agenda',     panel('agenda',     TTL.agenda,     loadAgenda));
-app.get('/api/panels/reminders',  panel('reminders',  TTL.reminders,  () => caldav.fetchReminders()));
+app.get('/api/panels/reminders',  panel('reminders',  TTL.reminders,  loadAppleReminders));
 app.get('/api/panels/news', panel(
   req => `news:${req.query.cat || 'india'}`, TTL.news, req => news.fetchCategory(String(req.query.cat || 'india')),
 ));
@@ -277,6 +308,18 @@ app.get('/api/panels/links', (_req, res) => {
   } catch { /* malformed QUICK_LINKS is ignored; /api/status reports it */ }
   res.json(links);
 });
+
+// ─── iPHONE SHORTCUT SYNC + ICLOUD CHECK ──────────────────────────────────────
+app.post(INGEST_PATH, (req, res) => {
+  const items = parsePushed(req.body);
+  if (!items) return res.status(400).json({ error: 'Send { "text": "title|due|list" lines } or { "reminders": [...] }' });
+  try { fs.writeFileSync(PUSHED_FILE, JSON.stringify({ syncedAt: new Date().toISOString(), items }, null, 2)); }
+  catch { return res.status(500).json({ error: 'Could not store the reminders' }); }
+  cache.clear();
+  res.json({ ok: true, count: items.length });
+});
+app.get('/api/ingest/link', (req, res) => res.json({ url: `${req.protocol}://${req.get('host')}${INGEST_PATH}?token=${INGEST_TOKEN}`, persistent: PERSISTENT }));
+app.get('/api/diagnostics/icloud', async (_req, res) => res.json(await caldav.diagnose()));
 
 // ─── STATUS ───────────────────────────────────────────────────────────────────
 app.get('/api/status', (_req, res) => {

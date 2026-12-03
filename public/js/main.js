@@ -35,6 +35,7 @@ const ACTIONS = {
   speakbrief: () => document.dispatchEvent(new Event('jarvis:togglespeak')),
   regen: async el => { el.disabled = true; await refreshAll({ force: true }); toast('Refreshed.', 'ok', 2000); },
   ask: el => askJarvis(el.dataset.q),
+  copy: async el => { try { await navigator.clipboard.writeText(el.dataset.text); toast('Link copied.', 'ok', 2000); } catch { toast('Copy failed — select the link manually.', 'err'); } },
   delrem: async el => { await fetch(`/api/reminders/${encodeURIComponent(el.dataset.id)}`, { method: 'DELETE' }); loadReminders(); },
   delmem: async el => { await fetch(`/api/memory/${Number(el.dataset.i)}`, { method: 'DELETE' }); loadMemory(); },
 };

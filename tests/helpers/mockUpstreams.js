@@ -93,17 +93,20 @@ function build() {
 function caldavHandler(req, res, url, origin, today, d) {
   const want = 'Basic ' + Buffer.from('me@icloud.com:app-pass').toString('base64');
   if (req.headers.authorization !== want) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="x"' }); return res.end(); }
-  const xml = body => { res.writeHead(207, { 'Content-Type': 'application/xml' }); res.end(`<?xml version="1.0" encoding="UTF-8"?>${body}`); };
+  // '/caldavnr/...' behaves like an iCloud account with upgraded Reminders: calendars only, no VTODO lists.
+  const noRem = url.pathname.startsWith('/caldavnr');
+  const pre = noRem ? '/caldavnr' : '/caldav';
+  const xml = body => { res.writeHead(207, { 'Content-Type': 'application/xml' }); res.end(`<?xml version="1.0" encoding="UTF-8"?>${body}`.replaceAll('/caldav/', pre + '/')); };
   const ymd = x => x.replace(/-/g, '');
   const vcal = items => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mock//EN\r\n${items}END:VCALENDAR\r\n`;
   const todo = (uid, lines) => `BEGIN:VTODO\r\nUID:${uid}\r\n${lines}\r\nEND:VTODO\r\n`;
-  const p = url.pathname;
+  const p = url.pathname.replace(pre, '/caldav');
 
   if (p === '/caldav/') return xml(`<D:multistatus xmlns:D="DAV:"><D:response><D:href>/caldav/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/caldav/principal/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`);
   if (p === '/caldav/principal/') return xml(`<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><response><href>/caldav/principal/</href><propstat><prop><C:calendar-home-set><href>${origin}/caldav/home/</href></C:calendar-home-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`);
   if (p === '/caldav/home/') {
     const cal = (href, name, comps) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>${name}</d:displayname><c:supported-calendar-component-set>${comps.map(c => `<c:comp name="${c}"/>`).join('')}</c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
-    return xml(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/caldav/home/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>${cal('/caldav/home/reminders/', 'Reminders', ['VTODO'])}${cal('/caldav/home/work/', 'Work', ['VEVENT'])}${cal('/caldav/home/noise/', 'Holidays', ['VEVENT'])}</d:multistatus>`);
+    return xml(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/caldav/home/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>${noRem ? '' : cal('/caldav/home/reminders/', 'Reminders', ['VTODO'])}${cal('/caldav/home/work/', 'Work', ['VEVENT'])}${cal('/caldav/home/noise/', 'Holidays', ['VEVENT'])}</d:multistatus>`);
   }
   const wrap = data => `<d:response><d:href>${p}1.ics</d:href><d:propstat><d:prop><c:calendar-data>${data}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
   const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -162,6 +165,7 @@ function start() {
     resolve({
       port, origin, hits, fixtures: fx,
       icloud: { ICLOUD_APPLE_ID: 'me@icloud.com', ICLOUD_APP_PASSWORD: 'app-pass', ICLOUD_CALDAV_URL: `${origin}/caldav`, ICLOUD_EXCLUDE: 'holidays' },
+      icloudNoReminders: { ICLOUD_APPLE_ID: 'me@icloud.com', ICLOUD_APP_PASSWORD: 'app-pass', ICLOUD_CALDAV_URL: `${origin}/caldavnr`, ICLOUD_EXCLUDE: 'holidays' },
       env: {
         REVIEW_DASHBOARD_API: `${origin}/rd`,
         PRAYAS_API: `${origin}/prayas`, PRAYAS_ADMIN_USER: 'admin', PRAYAS_ADMIN_PASS: 'pw',

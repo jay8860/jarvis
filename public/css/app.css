@@ -264,3 +264,6 @@ textarea.input { resize: vertical; min-height: 130px; line-height: 1.5; }
 .step { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; font-size: 13px; }
 .step p { margin: 6px 0 0; } .step-h { display: flex; align-items: center; gap: 8px; } .step-h .ring { margin-top: 0; }
 .step code { font: 12px var(--mono); background: var(--surface-3); padding: 1px 6px; border-radius: 5px; color: var(--accent); }
+
+.guide { margin: 8px 0 4px; padding-left: 20px; } .guide li { margin: 5px 0; }
+.setup code { overflow-wrap: anywhere; }

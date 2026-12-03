@@ -269,3 +269,81 @@ test('A Railway volume is detected automatically as persistent storage', async (
     assert.strictEqual((await s.get('/api/status')).setup.find(x => x.id === 'storage').done, true);
   } finally { s.stop(); fs.rmSync(vol, { recursive: true, force: true }); }
 });
+
+// ── accounts whose Reminders Apple does not expose over CalDAV ──
+const token = async s => new URL((await s.get('/api/ingest/link')).url).searchParams.get('token');
+const push = (s, tk, body) => fetch(`${s.url}/api/ingest/reminders?token=${tk}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+test('iCloud login that exposes no Reminders lists is explained, never shown as an empty "all clear"', async () => {
+  const s = await startServer(up.icloudNoReminders);
+  try {
+    const r = await s.get('/api/panels/reminders');
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.configured, true);
+    assert.strictEqual(r.code, 'NO_REMINDER_LISTS');
+    assert.match(r.error, /not sharing any Reminders lists/);
+    const dx = await s.get('/api/diagnostics/icloud');
+    assert.strictEqual(dx.login, true);
+    assert.deepStrictEqual(dx.reminderLists, []);
+    assert.deepStrictEqual(dx.eventCalendars, ['Work'], 'calendar still readable; excluded calendars hidden');
+    assert.match(dx.summary, /iPhone Shortcut/);
+    // …and the calendar side is unaffected
+    const ag = await s.get('/api/panels/agenda');
+    assert.ok(ag.data.items.some(e => e.title === 'Site inspection — Barsur'));
+  } finally { s.stop(); }
+});
+
+test('Shortcut sync: token-gated, accepts text lines or JSON, and feeds the reminders panel', async () => {
+  const s = await startServer({ ...up.icloudNoReminders });
+  try {
+    const tk = await token(s);
+    assert.ok(tk && tk.length >= 32);
+    assert.strictEqual((await push(s, 'wrong', { text: 'x' })).status, 200, 'no site password configured here, so open');
+    const t = today(), y = addDays(t, -1), later = addDays(t, 4);
+    const res = await push(s, tk, { text: `Call the SP|${t} 17:00|Work|1\nFile ATR|${y}|Work\nBuy a gift||Home\n\nPlan Republic Day|${later} 10:30|Work` });
+    assert.deepStrictEqual(await res.json(), { ok: true, count: 4 });
+    const r = await s.get('/api/panels/reminders');
+    assert.strictEqual(r.ok, true, JSON.stringify(r));
+    assert.strictEqual(r.data.source, 'shortcut');
+    assert.match(r.data.icloudProblem, /not sharing any Reminders lists/);
+    assert.deepStrictEqual(r.data.counts, { total: 4, overdue: 1, today: 1, upcoming: 1, undated: 1 });
+    assert.deepStrictEqual(r.data.items.map(i => i.title), ['File ATR', 'Call the SP', 'Plan Republic Day', 'Buy a gift']);
+    assert.strictEqual(r.data.items[1].time, '05:00 PM');
+    assert.strictEqual(r.data.items[1].priority, 'High');
+
+    // a later sync replaces the previous snapshot, and an empty list is valid ("nothing open")
+    await push(s, tk, { reminders: [{ title: 'Only one', due: `${t}T09:00:00+05:30`, list: 'Work' }] });
+    const r2 = await s.get('/api/panels/reminders');
+    assert.deepStrictEqual(r2.data.items.map(i => [i.title, i.time]), [['Only one', '09:00 AM']]);
+    await push(s, tk, { text: '' });
+    assert.strictEqual((await s.get('/api/panels/reminders')).data.counts.total, 0);
+
+    assert.strictEqual((await push(s, tk, { nonsense: true })).status, 400);
+  } finally { s.stop(); }
+});
+
+test('With a site password, only the sync token (and only on the sync path) bypasses it', async () => {
+  const creds = { JARVIS_AUTH_USER: 'u', JARVIS_AUTH_PASS: 'p' };
+  const basic = { Authorization: 'Basic ' + Buffer.from('u:p').toString('base64') };
+  const s = await startServer({ ...creds, INGEST_TOKEN: 'a'.repeat(40) });
+  try {
+    const body = JSON.stringify({ text: 'Buy milk' });
+    const post = (q, h = {}) => fetch(`${s.url}/api/ingest/reminders${q}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...h }, body });
+    assert.strictEqual((await post('')).status, 401, 'no token, no password');
+    assert.strictEqual((await post('?token=wrong')).status, 401);
+    assert.strictEqual((await post(`?token=${'a'.repeat(40)}`)).status, 200, 'token works without the password');
+    assert.strictEqual((await post('', { 'X-Ingest-Token': 'a'.repeat(40) })).status, 200, 'header form works too');
+    assert.strictEqual((await fetch(`${s.url}/api/memory?token=${'a'.repeat(40)}`)).status, 401, 'token grants nothing else');
+    assert.strictEqual((await fetch(`${s.url}/api/ingest/link?token=${'a'.repeat(40)}`)).status, 401, 'link is only shown to a signed-in owner');
+    assert.strictEqual((await fetch(`${s.url}/api/ingest/link`, { headers: basic })).status, 200);
+  } finally { s.stop(); }
+});
+
+test('Wrong app password shows up in the iCloud check with the fix', async () => {
+  const s = await startServer({ ...up.icloud, ICLOUD_APP_PASSWORD: 'bad' });
+  try {
+    const dx = await s.get('/api/diagnostics/icloud');
+    assert.strictEqual(dx.login, false);
+    assert.match(dx.summary, /create a new app password/);
+  } finally { s.stop(); }
+});

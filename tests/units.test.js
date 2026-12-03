@@ -82,3 +82,21 @@ test('Apple Reminder due dates: date-only, UTC, floating (India) and named zones
   assert.strictEqual(parseDue(undefined), null);
   assert.strictEqual(parseDue('garbage'), null);
 });
+
+test('pushed reminder parsing: shortcut text lines, JSON, due formats and priorities', () => {
+  const { parsePushed, parseDueText } = require('../lib/reminders');
+  assert.deepStrictEqual(parseDueText('2026-12-05 17:00'), { date: '2026-12-05', time: '05:00 PM' });
+  assert.deepStrictEqual(parseDueText('2026-12-05'), { date: '2026-12-05', time: '' });
+  assert.deepStrictEqual(parseDueText('2026-12-05T11:30:00Z'), { date: '2026-12-05', time: '05:00 PM' });
+  assert.deepStrictEqual(parseDueText('2026-12-05T23:30:00-05:00'), { date: '2026-12-06', time: '10:00 AM' });
+  assert.strictEqual(parseDueText(''), null);
+  assert.strictEqual(parseDueText('(null)'), null);
+  assert.strictEqual(parseDueText('tomorrow'), null);
+
+  const rows = parsePushed({ text: 'A|2026-12-05 09:00|Work|high\n|2026-12-05|Work\nB||Home|7\n  \nC' });
+  assert.deepStrictEqual(rows.map(r => [r.title, r.due, r.list, r.priority]), [['A', '2026-12-05', 'Work', 'High'], ['B', null, 'Home', 'Low'], ['C', null, 'Reminders', '']], 'blank titles dropped');
+  assert.strictEqual(parsePushed({ reminders: [{ name: 'Via name', due: '2026-12-05', priority: 5 }, { title: '  ' }] })[0].priority, 'Medium');
+  assert.strictEqual(parsePushed({ foo: 1 }), null);
+  assert.deepStrictEqual(parsePushed({ text: '' }), []);
+  assert.strictEqual(parsePushed({ text: Array.from({ length: 500 }, (_, i) => `t${i}`).join('\n') }).length, 300, 'capped');
+});

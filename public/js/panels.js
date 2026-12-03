@@ -8,6 +8,7 @@ let memory = { facts: [] };
 let links = [];
 let newsCats = [];
 let newsCat = 'india';
+let syncUrl = '';
 
 const st = name => state[name] || { status: 'loading' };
 
@@ -15,7 +16,7 @@ const SETUP = {
   weather: ['Weather isn’t connected', 'Add <code>OPENWEATHER_API_KEY</code> in Railway Variables (free key from openweathermap.org).'],
   inbox: ['Gmail isn’t connected', 'Open <a href="/auth/google">/auth/google</a>, approve access, then add the token it shows as <code>GOOGLE_REFRESH_TOKEN</code>.'],
   agenda: ['Calendar isn’t connected', 'Add <code>ICLOUD_APPLE_ID</code> and <code>ICLOUD_APP_PASSWORD</code> (or a public <code>APPLE_CALENDAR_URL</code>) in Railway Variables.'],
-  reminders: ['Apple Reminders aren’t connected', 'Add <code>ICLOUD_APPLE_ID</code> and <code>ICLOUD_APP_PASSWORD</code> — the same two values your Review Dashboard already uses.'],
+  reminders: ['Apple Reminders aren’t connected', 'Either add <code>ICLOUD_APPLE_ID</code> and <code>ICLOUD_APP_PASSWORD</code>, or sync from your iPhone with the steps below (works for every account).'],
   prayas: ['JanPrayas isn’t connected', 'Add <code>PRAYAS_API</code> (your JanPrayas site URL). Optionally <code>PRAYAS_ADMIN_USER</code> / <code>PRAYAS_ADMIN_PASS</code> to see items awaiting your action.'],
   grievances: ['Grievance system isn’t connected', 'Add <code>GRIEVANCE_API</code>, <code>GRIEVANCE_USER</code> and <code>GRIEVANCE_PASS</code> in Railway Variables.'],
   review: ['Review Dashboard isn’t reachable', 'Check <code>REVIEW_DASHBOARD_API</code> in Railway Variables.'],
@@ -31,9 +32,9 @@ export async function loadSource(name, url) {
   const s = (state[name] ||= { status: 'loading' });
   try {
     const j = await getJson(url || `/api/panels/${name}`);
-    if (j?.ok) Object.assign(s, { status: 'ok', data: j.data, stale: Boolean(j.stale), warning: j.warning, fetchedAt: j.fetchedAt, error: null });
+    if (j?.ok) Object.assign(s, { status: 'ok', data: j.data, stale: Boolean(j.stale), warning: j.warning, fetchedAt: j.fetchedAt, error: null, code: null });
     else if (j && j.configured === false) Object.assign(s, { status: 'off', data: null, error: j.error });
-    else Object.assign(s, { status: s.data ? 'ok' : 'error', stale: Boolean(s.data), error: j?.error || 'Unavailable' });
+    else Object.assign(s, { status: s.data ? 'ok' : 'error', stale: Boolean(s.data), error: j?.error || 'Unavailable', code: j?.code });
   } catch (e) {
     Object.assign(s, { status: s.data ? 'ok' : 'error', stale: Boolean(s.data), error: e.message });
   }
@@ -60,6 +61,7 @@ export async function initStatic() {
   $('#openBanner').hidden = !appStatus || appStatus.protected !== false;
   try { links = await getJson('/api/panels/links'); } catch { links = []; }
   try { newsCats = await getJson('/api/news/categories'); } catch { newsCats = []; }
+  try { syncUrl = (await getJson('/api/ingest/link')).url; } catch { syncUrl = ''; }
   renderLinks(); renderNewsTabs(); renderChips(); renderSetup();
 }
 
@@ -224,6 +226,16 @@ export function renderAgenda() {
   meta('agenda', 'm-agenda');
 }
 
+const shortcutGuide = () => html`<div class="setup" style="margin-top:10px"><b>Sync your Apple Reminders from your iPhone (one time, about 5 minutes)</b>
+  <ol class="guide"><li>Open the <b>Shortcuts</b> app, tap <b>+</b>, and name it “Send reminders to Jarvis”.</li>
+  <li>Add <b>Find Reminders</b> and set the filter to <i>Is Completed</i> · <i>No</i>.</li>
+  <li>Add <b>Repeat with Each</b> over those reminders. Inside it add a <b>Text</b> action containing <code>Name|Due Date|List</code> — insert each variable from the repeat item, and set Due Date’s format to Custom <code>yyyy-MM-dd HH:mm</code>.</li>
+  <li>After the loop add <b>Combine Text</b> on <i>Repeat Results</i>, separator <i>New Lines</i>.</li>
+  <li>Add <b>Get Contents of URL</b>: paste your link below, Method <b>POST</b>, Request Body <b>JSON</b>, add a <b>Text</b> field named <code>text</code> and set it to the Combined Text.</li>
+  <li>Shortcuts → <b>Automation</b> → <b>Time of Day</b> (say 7 am, 1 pm, 6 pm) → run this shortcut, <i>Run Immediately</i>.</li></ol>
+  ${syncUrl ? html`<p class="s">Your private link <button class="btn sm" data-action="copy" data-text="${syncUrl}">Copy link</button> <span class="muted">keep it private — it lets anyone replace your reminder list</span></p>` : ''}
+  <p class="s">Run the shortcut once by hand and your reminders appear here within a minute. <a href="/api/diagnostics/icloud" target="_blank" rel="noopener">Run the iCloud check</a></p></div>`;
+
 export function renderReminders() {
   const A = st('reminders'), R = st('review').data, t = ist().date;
   const rows = items => html`<div class="list">${items.map(i => html`<div class="row"><span class="ring ${i.overdue ? 'red' : i.today ? 'amber' : ''}" aria-hidden="true"></span>
@@ -232,11 +244,13 @@ export function renderReminders() {
 
   let apple;
   if (A.status === 'loading' && !A.data) apple = SKEL;
-  else if (A.status === 'off') { const [h, d] = SETUP.reminders; apple = raw(`<div class="setup"><b>${h}</b><br>${d}</div>`); }
+  else if (A.status === 'off') { const [h, d] = SETUP.reminders; apple = html`${raw(`<div class="setup"><b>${h}</b><br>${d}</div>`)}${shortcutGuide()}`; }
+  else if (!A.data && A.code === 'NO_REMINDER_LISTS') apple = html`<div class="errbox"><span>ℹ ${A.error}</span></div>${shortcutGuide()}`;
   else if (!A.data) apple = html`<div class="errbox"><span>⚠ ${A.error || 'Could not load.'}</span><button class="btn sm" data-action="retry" data-src="reminders">Retry</button></div>`;
   else {
     const d = A.data, od = d.items.filter(i => i.overdue), td = d.items.filter(i => i.today), up = d.items.filter(i => i.due && i.due > t), nd = d.items.filter(i => !i.due);
-    apple = html`${od.length ? html`<div class="sub-h" style="color:var(--red)">Overdue · ${od.length}</div>${rows(od)}` : ''}
+    const old = d.source === 'shortcut' && Date.now() - new Date(d.syncedAt).getTime() > 24 * 3600e3;
+    apple = html`${d.source === 'shortcut' ? html`<p class="s ${old ? 'stale' : 'muted'}">📱 Synced from your iPhone ${ago(d.syncedAt)}${old ? ' — run the shortcut to refresh' : ''}</p>` : ''}${od.length ? html`<div class="sub-h" style="color:var(--red)">Overdue · ${od.length}</div>${rows(od)}` : ''}
       ${td.length ? html`<div class="sub-h">Today · ${td.length}</div>${rows(td)}` : ''}
       ${up.length ? html`<div class="sub-h">Next 14 days · ${up.length}</div>${rows(up)}` : ''}
       ${!od.length && !td.length && !up.length ? empty('🎉', 'No Apple reminders due in the next two weeks.') : ''}
